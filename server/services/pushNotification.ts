@@ -148,8 +148,8 @@ class PushNotificationService {
     const payloadString = JSON.stringify({
       title: payload.title,
       body: payload.body,
-      icon: payload.icon || '/assets/giocasa_logo_circle.png',
-      badge: payload.badge || '/assets/giocasa_logo_circle.png',
+      icon: payload.icon || '/assets/giocasa_logo_192.png',
+      badge: payload.badge || '/assets/giocasa_logo_64.png',
       tag: payload.tag || `giocasa-${Date.now()}`,
       data: payload.data || {},
     });
@@ -191,27 +191,81 @@ class PushNotificationService {
 
   // EVENT DISPATCHERS
 
+  private formatDuration(minutes?: number): string {
+    if (!minutes || minutes <= 0) return '60 mins';
+    const hrs = Math.floor(minutes / 60);
+    const mins = minutes % 60;
+    if (hrs > 0 && mins > 0) return `${hrs} hr ${mins} mins`;
+    if (hrs > 0) return `${hrs} ${hrs === 1 ? 'hr' : 'hrs'}`;
+    return `${mins} mins`;
+  }
+
   public async notifyNewBooking(booking: Booking): Promise<void> {
-    const timeFormatted = booking.startTime || 'Time Scheduled';
+    const timeFormatted = booking.endTime ? `${booking.startTime} – ${booking.endTime}` : (booking.startTime || 'Time Scheduled');
     const resourceName = booking.resourceName || 'Gaming Station';
+    const durationText = this.formatDuration(booking.durationMinutes);
+    const bodyLines = [
+      `Customer: ${booking.customerName}`,
+      `Equipment: ${resourceName}`,
+      `Date: ${booking.date}`,
+      `Time: ${timeFormatted}`,
+      `Duration: ${durationText}`,
+      `Total: ₹${booking.totalAmount}`,
+      `Booking ID: #${booking.id}`,
+    ];
+
     await this.sendPushNotificationToAll({
-      title: '🎮 New Gaming Booking',
-      body: `Booking #${booking.id} by ${booking.customerName} for ${resourceName} (${booking.date} at ${timeFormatted})`,
+      title: 'GioCasa — New Gaming Booking',
+      body: bodyLines.join('\n'),
       tag: `booking-${booking.id}`,
       data: {
-        url: `/#/admin?adminTab=overview&bookingId=${encodeURIComponent(booking.id)}`,
+        url: `/#/admin?adminTab=stations&bookingId=${encodeURIComponent(booking.id)}`,
         type: 'booking',
+        bookingId: booking.id,
         reference: booking.id,
         timestamp: Date.now(),
       },
     });
+
+    // Also persist in-app admin notification to MongoDB/disk
+    try {
+      await dbService.createAdminNotification({
+        id: `notif-bk-${booking.id}`,
+        type: 'booking',
+        referenceId: booking.id,
+        title: 'GioCasa — New Gaming Booking',
+        customerName: booking.customerName,
+        details: resourceName,
+        date: booking.date,
+        time: timeFormatted,
+        duration: durationText,
+        amount: booking.totalAmount || 0,
+        status: booking.status ? booking.status.charAt(0).toUpperCase() + booking.status.slice(1) : 'Confirmed',
+        isRead: false,
+        createdAt: booking.createdAt || new Date().toISOString(),
+      });
+    } catch (e) {
+      console.warn('Failed to save in-app admin notification:', e);
+    }
   }
 
   public async notifyNewDiningReservation(reservation: DiningReservation): Promise<void> {
-    const ref = reservation.reference || (reservation as any).referenceCode || reservation.id;
+    const ref = reservation.referenceCode || reservation.reference || reservation.id;
+    const specialRequests = (reservation.specialRequests || '').trim();
+    const guestCount = reservation.guests || 1;
+    const bodyLines = [
+      `Customer: ${reservation.customerName}`,
+      `Guests: ${guestCount} ${guestCount === 1 ? 'Guest' : 'Guests'}`,
+      `Date & Time: ${reservation.date} at ${reservation.time}`,
+    ];
+    if (specialRequests) {
+      bodyLines.push(`Special Request: ${specialRequests}`);
+    }
+    bodyLines.push(`Reservation ID: #${ref}`);
+
     await this.sendPushNotificationToAll({
-      title: '🍽️ New Dining Table Reservation',
-      body: `Reservation #${ref} by ${reservation.customerName} for ${reservation.guests} guests (${reservation.date} at ${reservation.time})`,
+      title: 'GioCasa — New Dining Reservation',
+      body: bodyLines.join('\n'),
       tag: `dining-${ref}`,
       data: {
         url: `/#/admin/reservations?type=dining&ref=${encodeURIComponent(ref)}`,
@@ -220,14 +274,44 @@ class PushNotificationService {
         timestamp: Date.now(),
       },
     });
+
+    // Also persist in-app admin notification to MongoDB/disk
+    try {
+      await dbService.createAdminNotification({
+        id: `notif-dr-${ref}`,
+        type: 'dining',
+        referenceId: ref,
+        title: 'GioCasa — New Dining Reservation',
+        customerName: reservation.customerName,
+        details: `${guestCount} Guests • ${reservation.tablePreference || 'Indoor Dining'}`,
+        date: reservation.date,
+        time: reservation.time,
+        status: reservation.status ? reservation.status.charAt(0).toUpperCase() + reservation.status.slice(1) : 'Pending',
+        isRead: false,
+        createdAt: reservation.createdAt || new Date().toISOString(),
+      });
+    } catch (e) {
+      console.warn('Failed to save in-app admin notification:', e);
+    }
   }
 
   public async notifyNewEventReservation(reservation: EventReservation): Promise<void> {
-    const ref = reservation.reference || (reservation as any).referenceCode || reservation.id;
-    const eventType = reservation.eventType ? reservation.eventType.charAt(0).toUpperCase() + reservation.eventType.slice(1) : 'Party';
+    const ref = reservation.referenceCode || reservation.reference || reservation.id;
+    const eventType = reservation.eventType
+      ? reservation.eventType.charAt(0).toUpperCase() + reservation.eventType.slice(1)
+      : 'Special Celebration';
+    const guestCount = reservation.expectedGuests || (reservation as any).guests || 1;
+    const bodyLines = [
+      `Customer: ${reservation.customerName}`,
+      `Event Type: ${eventType}`,
+      `Date & Time: ${reservation.date} at ${reservation.time}`,
+      `Guests: ${guestCount} Guests`,
+      `Event ID: #${ref}`,
+    ];
+
     await this.sendPushNotificationToAll({
-      title: '🎉 New Event Reservation Enquiry',
-      body: `Enquiry #${ref} by ${reservation.customerName} (${eventType} on ${reservation.date})`,
+      title: 'GioCasa — New Event Enquiry',
+      body: bodyLines.join('\n'),
       tag: `event-${ref}`,
       data: {
         url: `/#/admin/reservations?type=events&ref=${encodeURIComponent(ref)}`,
@@ -236,32 +320,79 @@ class PushNotificationService {
         timestamp: Date.now(),
       },
     });
+
+    // Also persist in-app admin notification to MongoDB/disk
+    try {
+      await dbService.createAdminNotification({
+        id: `notif-ev-${ref}`,
+        type: 'event',
+        referenceId: ref,
+        title: 'GioCasa — New Event Enquiry',
+        customerName: reservation.customerName,
+        details: `${eventType} • ${guestCount} Guests`,
+        date: reservation.date,
+        time: reservation.time,
+        status: reservation.status ? reservation.status.charAt(0).toUpperCase() + reservation.status.slice(1) : 'Pending',
+        isRead: false,
+        createdAt: reservation.createdAt || new Date().toISOString(),
+      });
+    } catch (e) {
+      console.warn('Failed to save in-app admin notification:', e);
+    }
   }
 
   public async notifyNewTournamentRegistration(registration: any, tournament: any): Promise<void> {
     const ref = registration.registrationReference || registration.id;
     const title = tournament?.title || 'Tournament';
-    const tourId = tournament?.id || 'all';
+    const tourId = tournament?.id || tournament?.slug || 'all';
+    const playerId = registration.inGameId || registration.gioId || registration.playerId || 'N/A';
+    const bodyLines = [
+      `Player: ${registration.participantName}`,
+      `Player ID: ${playerId}`,
+      `Tournament: ${title}`,
+      `Registration ID: #${ref}`,
+    ];
+
     await this.sendPushNotificationToAll({
-      title: '🏆 New Tournament Registration',
-      body: `Registration #${ref} by ${registration.participantName} for ${title}`,
-      tag: `tournament-${registration.id}`,
+      title: 'GioCasa — New Tournament Registration',
+      body: bodyLines.join('\n'),
+      tag: `tournament-${registration.id || ref}`,
       data: {
         url: `/#/admin/tournaments/${encodeURIComponent(tourId)}/registrations?ref=${encodeURIComponent(ref)}`,
         type: 'tournament',
         reference: ref,
+        tournamentId: tourId,
         timestamp: Date.now(),
       },
     });
+
+    // Also persist in-app admin notification to MongoDB/disk
+    try {
+      await dbService.createAdminNotification({
+        id: `notif-tr-${ref}`,
+        type: 'tournament',
+        referenceId: ref,
+        title: 'GioCasa — New Tournament Registration',
+        customerName: registration.participantName || registration.playerName || 'Player',
+        details: `${title} (Gamer ID: ${playerId})`,
+        date: tournament?.startDate || new Date().toISOString().slice(0, 10),
+        time: tournament?.startTime || '12:00',
+        status: 'Registered',
+        isRead: false,
+        createdAt: registration.registeredAt || new Date().toISOString(),
+      });
+    } catch (e) {
+      console.warn('Failed to save in-app admin notification:', e);
+    }
   }
 
   public async sendTestNotification(deviceName?: string): Promise<{ sent: number; failed: number; removed: number }> {
     return await this.sendPushNotificationToAll({
-      title: '🔔 GioCasa Web Push Active!',
-      body: `Real-time alerts connected for ${deviceName || 'your admin device'}. You will receive instant notifications for new bookings, dining, events & tournaments.`,
+      title: 'GioCasa — Operations Push Active',
+      body: `Status: Connected\nDevice: ${deviceName || 'Admin Device'}\nAlerts: Gaming, Dining, Events & Tournaments active.\nSystem: Ready`,
       tag: `test-alert-${Date.now()}`,
       data: {
-        url: '/#/admin/contact',
+        url: '/#/admin',
         type: 'test',
         timestamp: Date.now(),
       },

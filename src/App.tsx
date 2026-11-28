@@ -98,6 +98,9 @@ export const App: React.FC = () => {
             targetBookingId={currentRoute.params.bookingId}
             targetRef={currentRoute.params.ref}
             targetType={currentRoute.params.type}
+            equipmentId={currentRoute.params.equipmentId || currentRoute.params.resourceId}
+            stationId={currentRoute.params.stationId || currentRoute.params.equipmentId || currentRoute.params.resourceId}
+            inspectionDate={currentRoute.params.date}
           />
         );
       case 'tournaments':
@@ -142,11 +145,15 @@ export const App: React.FC = () => {
               </Suspense>
             </main>
 
-            {/* Luxury Oversized Footer */}
-            <Footer onNavigate={navigateTo} />
+            {/* Luxury Oversized Footer (Hidden on Admin pages) */}
+            {currentRoute.page !== 'admin' && (
+              <Footer onNavigate={navigateTo} />
+            )}
 
-            {/* Mobile Bottom Quick Bar */}
-            <MobileBottomBar onNavigate={navigateTo} />
+            {/* Mobile Bottom Quick Bar (Hidden on Admin pages) */}
+            {currentRoute.page !== 'admin' && (
+              <MobileBottomBar onNavigate={navigateTo} />
+            )}
 
             {/* Floating WhatsApp Contact Button */}
             <WhatsAppFloater currentPage={currentRoute.page} />

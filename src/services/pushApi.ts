@@ -1,5 +1,6 @@
 import { getApiBaseUrl } from './apiConfig';
 import { AdminPushSubscription } from '../types';
+import { adminAuthService } from './adminAuthService';
 
 export function urlBase64ToUint8Array(base64String: string): Uint8Array {
   const clean = base64String.trim();
@@ -40,12 +41,7 @@ export class PushApiClient {
   }
 
   private getAuthHeaders(passcode?: string): Record<string, string> {
-    const token =
-      passcode ||
-      sessionStorage.getItem('giocasa_admin_token') ||
-      sessionStorage.getItem('giocasa_admin_passcode') ||
-      localStorage.getItem('giocasa_admin_passcode') ||
-      '';
+    const token = passcode || adminAuthService.getToken();
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'application/json',

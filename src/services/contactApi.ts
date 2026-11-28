@@ -1,4 +1,5 @@
 import { ContactSettings } from '../types';
+import { adminAuthService } from './adminAuthService';
 import { buildApiUrl } from './apiConfig';
 import { DEFAULT_WHATSAPP_NUMBER, DEFAULT_DISPLAY_PHONE } from '../utils/phone';
 
@@ -15,23 +16,14 @@ export const DEFAULT_CONTACT_SETTINGS: ContactSettings = {
   state: 'Uttar Pradesh',
   country: 'India',
   pincode: '224001',
-  googleMapsUrl: 'https://maps.google.com/?q=Ayodhya+Uttar+Pradesh',
+  googleMapsUrl: 'https://www.google.com/maps/place/GioCasa/@26.7855826,82.137547,17z/data=!3m1!4b1!4m6!3m5!1s0x399a07adf7b3c24f:0x8bea469861706a3d!8m2!3d26.7855778!4d82.1401219!16s%2Fg%2F11zgr_h13g?entry=ttu&g_ep=EgoyMDI2MTExMC4wIKXMDSoASAFQAw%3D%3D',
   instagramHandle: '@giocasa.ayodhya',
   instagramUrl: 'https://www.instagram.com/giocasacafe/',
 };
 
 class ContactApiClient {
   private getHeaders(passcode?: string): HeadersInit {
-    const token =
-      (passcode && passcode.trim()) ||
-      (typeof sessionStorage !== 'undefined'
-        ? sessionStorage.getItem('giocasa_admin_token') ||
-          sessionStorage.getItem('giocasa_admin_passcode')
-        : '') ||
-      (typeof localStorage !== 'undefined'
-        ? localStorage.getItem('giocasa_admin_passcode')
-        : '') ||
-      '';
+    const token = (passcode && passcode.trim()) || adminAuthService.getToken() || '';
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -51,9 +43,14 @@ class ContactApiClient {
    */
   async getSettings(): Promise<ContactSettings> {
     try {
-      const url = buildApiUrl('/contact/settings');
+      const baseUrl = buildApiUrl('/contact/settings');
+      const url = `${baseUrl}?_t=${Date.now()}`;
       const res = await fetch(url, {
-        headers: { Accept: 'application/json' },
+        headers: {
+          Accept: 'application/json',
+          'Cache-Control': 'no-cache',
+        },
+        cache: 'no-store',
       });
 
       if (!res.ok) {
@@ -75,9 +72,14 @@ class ContactApiClient {
    * Fetch admin contact settings (protected).
    */
   async getAdminSettings(passcode?: string): Promise<ContactSettings> {
-    const url = buildApiUrl('/admin/contact-settings');
+    const baseUrl = buildApiUrl('/admin/contact-settings');
+    const url = `${baseUrl}?_t=${Date.now()}`;
     const res = await fetch(url, {
-      headers: this.getHeaders(passcode),
+      headers: {
+        ...this.getHeaders(passcode),
+        'Cache-Control': 'no-cache',
+      },
+      cache: 'no-store',
     });
 
     const json = await res.json();

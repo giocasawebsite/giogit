@@ -23,6 +23,9 @@ export function parseCurrentRoute(): ParsedRoute {
   const queryParams = new URLSearchParams(queryString);
   const token = queryParams.get('token') || undefined;
   const resourceId = queryParams.get('resourceId') || undefined;
+  const equipmentId = queryParams.get('equipmentId') || queryParams.get('stationId') || resourceId || undefined;
+  const stationId = queryParams.get('stationId') || equipmentId || undefined;
+  const date = queryParams.get('date') || undefined;
   const bookingId = queryParams.get('bookingId') || undefined;
   const ref = queryParams.get('ref') || undefined;
   const type = queryParams.get('type') || undefined;
@@ -76,7 +79,7 @@ export function parseCurrentRoute(): ParsedRoute {
   // 3. ADMIN ROUTES
   if (segments[0] === 'admin') {
     if (segments.length === 1) {
-      return { page: 'admin', params: { adminTab: queryAdminTab || 'overview', bookingId, ref, type } };
+      return { page: 'admin', params: { adminTab: queryAdminTab || 'overview', bookingId, ref, type, equipmentId, stationId, resourceId, date } };
     }
 
     if (segments[1] === 'tournaments') {
@@ -128,14 +131,15 @@ export function parseCurrentRoute(): ParsedRoute {
     }
 
     if (segments[1] === 'equipment') {
-      return { page: 'admin', params: { adminTab: 'equipment' } };
+      const segId = segments[2];
+      return { page: 'admin', params: { adminTab: 'equipment', equipmentId: segId || equipmentId, stationId: segId || stationId, resourceId: segId || resourceId, date } };
     }
 
     if (segments[1] === 'reservations') {
       return { page: 'admin', params: { adminTab: 'reservations', ref, type } };
     }
 
-    return { page: 'admin', params: { adminTab: queryAdminTab || 'overview', bookingId, ref, type } };
+    return { page: 'admin', params: { adminTab: queryAdminTab || 'overview', bookingId, ref, type, equipmentId, stationId, resourceId, date } };
   }
 
   // 4. EXISTING CORE PAGES

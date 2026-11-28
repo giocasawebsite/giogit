@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
 import { MenuItem, CartItem } from '../types';
 import { businessConfig } from '../data/businessConfig';
+import { useContactSettings } from './ContactSettingsContext';
 
 interface OrderCartContextType {
   cart: CartItem[];
@@ -31,6 +32,7 @@ interface OrderCartContextType {
 const OrderCartContext = createContext<OrderCartContextType | undefined>(undefined);
 
 export const OrderCartProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
+  const { settings } = useContactSettings();
   const [cart, setCart] = useState<CartItem[]>(() => {
     try {
       const saved = localStorage.getItem('giocasa_cart');
@@ -101,7 +103,8 @@ export const OrderCartProvider: React.FC<{ children: ReactNode }> = ({ children 
   const totalAmount = subtotal + deliveryFee;
 
   const getWhatsAppOrderUrl = () => {
-    if (cart.length === 0) return `https://wa.me/${businessConfig.contact.whatsappNumber}?text=${encodeURIComponent("Hello GioCasa! I'd like to place an order.")}`;
+    const whatsappNumber = settings.whatsappNumber || businessConfig.contact.whatsappNumber;
+    if (cart.length === 0) return `https://wa.me/${whatsappNumber}?text=${encodeURIComponent("Hello GioCasa! I'd like to place an order.")}`;
 
     const itemsSummary = cart
       .map(i => `• ${i.quantity}x ${i.item.name} (₹${typeof i.item.price === 'number' ? i.item.price * i.quantity : 'MRP'})`)
@@ -126,7 +129,7 @@ ${notes ? `*Special Notes:* ${notes}` : ''}
 
 Please confirm preparation & delivery time! Thank you.`;
 
-    return `https://wa.me/${businessConfig.contact.whatsappNumber}?text=${encodeURIComponent(msg)}`;
+    return `https://wa.me/${whatsappNumber}?text=${encodeURIComponent(msg)}`;
   };
 
   return (

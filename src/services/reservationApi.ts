@@ -1,5 +1,6 @@
 import { getApiBaseUrl } from './apiConfig';
 import { DiningReservation, EventReservation } from '../types';
+import { adminAuthService } from './adminAuthService';
 
 export interface CreateDiningReservationRequest {
   customerName: string;
@@ -35,7 +36,7 @@ export class ReservationApiClient {
   }
 
   private getAuthHeaders(passcode?: string): Record<string, string> {
-    const token = passcode || sessionStorage.getItem('giocasa_admin_token') || '';
+    const token = passcode || adminAuthService.getToken() || '';
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'application/json',
@@ -102,11 +103,13 @@ export class ReservationApiClient {
 
   async getAdminDiningReservations(
     passcode?: string,
-    filter?: { status?: string; date?: string; search?: string }
+    filter?: { status?: string; date?: string; startDate?: string; endDate?: string; search?: string }
   ): Promise<{ reservations: DiningReservation[]; metrics: { total: number; pending: number; confirmed: number } }> {
     const params = new URLSearchParams();
     if (filter?.status && filter.status !== 'all') params.append('status', filter.status);
     if (filter?.date) params.append('date', filter.date);
+    if (filter?.startDate) params.append('startDate', filter.startDate);
+    if (filter?.endDate) params.append('endDate', filter.endDate);
     if (filter?.search) params.append('search', filter.search);
 
     const qs = params.toString() ? `?${params.toString()}` : '';
@@ -123,11 +126,13 @@ export class ReservationApiClient {
 
   async getAdminEventReservations(
     passcode?: string,
-    filter?: { status?: string; date?: string; search?: string }
+    filter?: { status?: string; date?: string; startDate?: string; endDate?: string; search?: string }
   ): Promise<{ reservations: EventReservation[]; metrics: { total: number; pending: number; confirmed: number } }> {
     const params = new URLSearchParams();
     if (filter?.status && filter.status !== 'all') params.append('status', filter.status);
     if (filter?.date) params.append('date', filter.date);
+    if (filter?.startDate) params.append('startDate', filter.startDate);
+    if (filter?.endDate) params.append('endDate', filter.endDate);
     if (filter?.search) params.append('search', filter.search);
 
     const qs = params.toString() ? `?${params.toString()}` : '';

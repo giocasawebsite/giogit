@@ -10,10 +10,12 @@ router.use(requireAdminAuth);
 // GET /api/admin/reservations/dining - List dining reservations with filters
 router.get('/dining', async (req: Request, res: Response) => {
   try {
-    const { status, date, search } = req.query;
+    const { status, date, startDate, endDate, search } = req.query;
     const reservations = await dbService.getDiningReservations({
       status: status ? String(status) : undefined,
       date: date ? String(date) : undefined,
+      startDate: startDate ? String(startDate) : undefined,
+      endDate: endDate ? String(endDate) : undefined,
       search: search ? String(search) : undefined,
     });
 
@@ -40,10 +42,12 @@ router.get('/dining', async (req: Request, res: Response) => {
 // GET /api/admin/reservations/events - List event enquiries with filters
 router.get('/events', async (req: Request, res: Response) => {
   try {
-    const { status, date, search } = req.query;
+    const { status, date, startDate, endDate, search } = req.query;
     const reservations = await dbService.getEventReservations({
       status: status ? String(status) : undefined,
       date: date ? String(date) : undefined,
+      startDate: startDate ? String(startDate) : undefined,
+      endDate: endDate ? String(endDate) : undefined,
       search: search ? String(search) : undefined,
     });
 

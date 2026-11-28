@@ -157,11 +157,17 @@ async function runWebPushTestSuite() {
     await new Promise((r) => setTimeout(r, 80));
     const bookingAlert = dispatchedAlerts.find((a) => a.data?.type === 'booking');
     assert(bookingAlert, 'Push notification must be dispatched for new gaming booking');
-    assert(bookingAlert.title.includes('New Gaming Booking'), 'Title should state New Gaming Booking');
-    assert(bookingAlert.body.includes('Aarav Verma'), 'Body must mention customer name');
-    assert(bookingAlert.body.includes(bookingJson.data.id), 'Body must contain booking ID');
-    assert.strictEqual(bookingAlert.data.url, '/#/admin', 'Clicking booking notification must open admin overview');
-    console.log(`  ✅ PASS: Gaming booking alert triggered -> "${bookingAlert.title}": ${bookingAlert.body}`);
+    assert.strictEqual(bookingAlert.title, 'GioCasa — New Gaming Booking', 'Title should be GioCasa — New Gaming Booking');
+    assert(bookingAlert.body.includes('Customer: Aarav Verma'), 'Body must mention customer name');
+    assert(bookingAlert.body.includes(`Booking ID: #${bookingJson.data.id}`), 'Body must contain booking ID');
+    assert(bookingAlert.body.includes('Total: ₹'), 'Body must contain total amount');
+    assert.strictEqual(
+      bookingAlert.data.url,
+      `/#/admin?adminTab=stations&bookingId=${encodeURIComponent(bookingJson.data.id)}`,
+      'Clicking booking notification must open exact booking in stations'
+    );
+    assert.strictEqual(bookingAlert.data.bookingId, bookingJson.data.id);
+    console.log(`  ✅ PASS: Gaming booking alert triggered -> "${bookingAlert.title}":\n${bookingAlert.body}`);
 
     // 4.2 Dining Table Reservation Event (1st Floor Restaurant)
     const testDiningPhone = '97' + String(Math.floor(Math.random() * 90000000) + 10000000);
@@ -185,11 +191,16 @@ async function runWebPushTestSuite() {
     await new Promise((r) => setTimeout(r, 80));
     const diningAlert = dispatchedAlerts.find((a) => a.data?.type === 'dining');
     assert(diningAlert, 'Push notification must be dispatched for new dining table reservation');
-    assert(diningAlert.title.includes('New Dining Table Reservation'));
-    assert(diningAlert.body.includes('Meera Kapoor'));
-    assert(diningAlert.body.includes(diningJson.data.reference));
-    assert.strictEqual(diningAlert.data.url, '/#/admin/reservations', 'Clicking dining notification must open reservations tab');
-    console.log(`  ✅ PASS: Dining reservation alert triggered -> "${diningAlert.title}": ${diningAlert.body}`);
+    assert.strictEqual(diningAlert.title, 'GioCasa — New Dining Reservation');
+    assert(diningAlert.body.includes('Customer: Meera Kapoor'));
+    assert(diningAlert.body.includes('Guests: 4 Guests'));
+    assert(diningAlert.body.includes(`Reservation ID: #${diningJson.data.reference}`));
+    assert.strictEqual(
+      diningAlert.data.url,
+      `/#/admin/reservations?type=dining&ref=${encodeURIComponent(diningJson.data.reference)}`,
+      'Clicking dining notification must open exact dining reservation'
+    );
+    console.log(`  ✅ PASS: Dining reservation alert triggered -> "${diningAlert.title}":\n${diningAlert.body}`);
 
     // 4.3 Event Reservation Enquiry Event
     const eventRes = await fetch(`${baseUrl}/api/reservations/event`, {
@@ -213,11 +224,17 @@ async function runWebPushTestSuite() {
     await new Promise((r) => setTimeout(r, 80));
     const eventAlert = dispatchedAlerts.find((a) => a.data?.type === 'event');
     assert(eventAlert, 'Push notification must be dispatched for new event enquiry');
-    assert(eventAlert.title.includes('New Event Reservation Enquiry'));
-    assert(eventAlert.body.includes('Vikram Singhania'));
-    assert(eventAlert.body.includes(eventJson.data.reference));
-    assert.strictEqual(eventAlert.data.url, '/#/admin/reservations');
-    console.log(`  ✅ PASS: Event enquiry alert triggered -> "${eventAlert.title}": ${eventAlert.body}`);
+    assert.strictEqual(eventAlert.title, 'GioCasa — New Event Enquiry');
+    assert(eventAlert.body.includes('Customer: Vikram Singhania'));
+    assert(eventAlert.body.includes('Event Type: Corporate Celebration'));
+    assert(eventAlert.body.includes('Guests: 25 Guests'));
+    assert(eventAlert.body.includes(`Event ID: #${eventJson.data.reference}`));
+    assert.strictEqual(
+      eventAlert.data.url,
+      `/#/admin/reservations?type=events&ref=${encodeURIComponent(eventJson.data.reference)}`,
+      'Clicking event notification must open exact event enquiry'
+    );
+    console.log(`  ✅ PASS: Event enquiry alert triggered -> "${eventAlert.title}":\n${eventAlert.body}`);
 
     // 4.4 Tournament Registration Event
     const tournaments = await dbService.getTournaments();
@@ -252,10 +269,12 @@ async function runWebPushTestSuite() {
     await new Promise((r) => setTimeout(r, 80));
     const tourneyAlert = dispatchedAlerts.find((a) => a.data?.type === 'tournament');
     assert(tourneyAlert, 'Push notification must be dispatched for new tournament registration');
-    assert(tourneyAlert.title.includes('New Tournament Registration'));
-    assert(tourneyAlert.body.includes('Arjun Das'));
-    assert.strictEqual(tourneyAlert.data.url, '/#/admin/tournaments');
-    console.log(`  ✅ PASS: Tournament registration alert triggered -> "${tourneyAlert.title}": ${tourneyAlert.body}`);
+    assert.strictEqual(tourneyAlert.title, 'GioCasa — New Tournament Registration');
+    assert(tourneyAlert.body.includes('Player: Arjun Das'));
+    assert(tourneyAlert.body.includes(`Player ID: ${inGameId}`));
+    assert(tourneyAlert.body.includes(`Registration ID: #${regJson.data.registration.registrationReference}`));
+    assert(tourneyAlert.data.url.includes(`/tournaments/${encodeURIComponent(tournament.id)}/registrations`));
+    console.log(`  ✅ PASS: Tournament registration alert triggered -> "${tourneyAlert.title}":\n${tourneyAlert.body}`);
 
     // Restore original send function
     pushNotificationService.sendPushNotificationToAll = originalSend;

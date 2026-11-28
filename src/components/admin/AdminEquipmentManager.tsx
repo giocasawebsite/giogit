@@ -35,13 +35,23 @@ import { GamingResource, GameItem, EquipmentSummary, Booking, TimeSlot } from '.
 import { equipmentApi } from '../../services/equipmentApi';
 import { bookingApi } from '../../services/bookingApi';
 import { imageUploadService, compressImage } from '../../services/imageUploadService';
+import { calculateBookingPrice } from '../../utils/pricing';
+import { getBookingDateStyle } from '../../utils/bookingDateCategory';
+import { AdminDiscountSection } from './AdminDiscountSection';
 
 interface AdminEquipmentManagerProps {
   passcode: string;
   onRefreshData?: () => void;
+  equipmentId?: string;
+  inspectionDate?: string;
 }
 
-export const AdminEquipmentManager: React.FC<AdminEquipmentManagerProps> = ({ passcode, onRefreshData }) => {
+export const AdminEquipmentManager: React.FC<AdminEquipmentManagerProps> = ({
+  passcode,
+  onRefreshData,
+  equipmentId,
+  inspectionDate,
+}) => {
   const [activeSubTab, setActiveSubTab] = useState<'machines' | 'games'>('machines');
   
   // Data states
@@ -112,6 +122,65 @@ export const AdminEquipmentManager: React.FC<AdminEquipmentManagerProps> = ({ pa
   const [inspectorError, setInspectorError] = useState<string | null>(null);
   const [inspectorActionLoading, setInspectorActionLoading] = useState<boolean>(false);
 
+  // Manual Booking Modal inside Equipment Inspector
+  const [showManualModal, setShowManualModal] = useState<boolean>(false);
+  const [returnToInspectorStation, setReturnToInspectorStation] = useState<{
+    station: GamingResource;
+    date: string;
+  } | null>(null);
+  const [manualForm, setManualForm] = useState({
+    customerName: '',
+    phone: '',
+    resourceId: '',
+    date: new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }),
+    startTime: '14:00',
+    endTime: '15:00',
+    durationMinutes: 60,
+    numberOfPeople: 1,
+    paymentStatus: 'unpaid' as 'paid' | 'unpaid' | 'pending',
+    notes: 'Manual booking via Equipment Inspector',
+  });
+  const [manualDiscountType, setManualDiscountType] = useState<'percentage' | 'fixed' | 'none'>('none');
+  const [manualDiscountValue, setManualDiscountValue] = useState<number>(0);
+  const [manualDiscountReason, setManualDiscountReason] = useState<string>('');
+  const [manualPaymentMethod, setManualPaymentMethod] = useState<'cash' | 'upi' | 'card' | 'other'>('cash');
+  const [manualSubmitting, setManualSubmitting] = useState<boolean>(false);
+  const [manualError, setManualError] = useState<string | null>(null);
+
+  const timeToMins = (time: string) => {
+    if (!time) return 0;
+    const [h, m] = time.split(':').map(Number);
+    return (h || 0) * 60 + (m || 0);
+  };
+
+  const getManualDurationAndPrice = (resId: string, startTime: string, endTime: string, people: number = 1) => {
+    const res = resources.find((r) => r.id === resId);
+    if (!startTime || !endTime) return { duration: 0, price: 0, formattedDuration: '0m', valid: false };
+    const startM = timeToMins(startTime);
+    const endM = timeToMins(endTime);
+    const duration = endM > startM ? endM - startM : (endM < startM ? (24 * 60 - startM) + endM : 0);
+    if (duration <= 0) return { duration: 0, price: 0, formattedDuration: '0m', valid: false };
+    const price = res ? calculateBookingPrice(res.category, duration, people, res.ratePerHour) : 0;
+    const hours = Math.floor(duration / 60);
+    const mins = duration % 60;
+    const formattedDuration = hours > 0 ? `${hours}h ${mins > 0 ? `${mins}m` : ''}`.trim() : `${mins}m`;
+    return { duration, price, formattedDuration, valid: true };
+  };
+
+  // Restore inspected station context on mount or URL change
+  useEffect(() => {
+    if (equipmentId && resources.length > 0) {
+      const targetId = equipmentId.trim().toLowerCase();
+      const matched = resources.find((r) => r.id.toLowerCase() === targetId);
+      if (matched && (!selectedStationForAvailability || selectedStationForAvailability.id !== matched.id)) {
+        setSelectedStationForAvailability(matched);
+        const targetDate = inspectionDate || inspectorDate;
+        setInspectorDate(targetDate);
+        loadStationAvailability(matched.id, targetDate);
+      }
+    }
+  }, [equipmentId, inspectionDate, resources]);
+
   // Time format helper (12-hour AM/PM)
   const formatTime12 = (time24?: string): string => {
     if (!time24) return '';
@@ -171,12 +240,214 @@ export const AdminEquipmentManager: React.FC<AdminEquipmentManagerProps> = ({ pa
   const handleOpenAvailabilityInspector = (station: GamingResource) => {
     setSelectedStationForAvailability(station);
     loadStationAvailability(station.id, inspectorDate);
+    if (typeof window !== 'undefined') {
+      window.history.replaceState(
+        null,
+        '',
+        `#/admin?adminTab=equipment&equipmentId=${encodeURIComponent(station.id)}&date=${encodeURIComponent(inspectorDate)}`
+      );
+    }
+  };
+
+  const handleCloseAvailabilityInspector = () => {
+    setSelectedStationForAvailability(null);
+    setShowManualModal(false);
+    if (typeof window !== 'undefined') {
+      window.history.replaceState(null, '', '#/admin?adminTab=equipment');
+    }
   };
 
   const handleInspectorDateChange = (newDate: string) => {
     setInspectorDate(newDate);
     if (selectedStationForAvailability) {
       loadStationAvailability(selectedStationForAvailability.id, newDate);
+      if (typeof window !== 'undefined') {
+        window.history.replaceState(
+          null,
+          '',
+          `#/admin?adminTab=equipment&equipmentId=${encodeURIComponent(selectedStationForAvailability.id)}&date=${encodeURIComponent(newDate)}`
+        );
+      }
+    }
+  };
+
+  const handleOpenManualBooking = () => {
+    if (!selectedStationForAvailability) return;
+    const targetStation = selectedStationForAvailability;
+    const targetDate = inspectorDate;
+
+    // 1. Stash context so we immediately return to this exact inspection view on save/cancel
+    setReturnToInspectorStation({
+      station: targetStation,
+      date: targetDate,
+    });
+
+    // 2. Preselect resource ID, date, and capacity for this same equipment
+    setManualForm({
+      customerName: '',
+      phone: '',
+      resourceId: targetStation.id,
+      date: targetDate,
+      startTime: '14:00',
+      endTime: '15:00',
+      durationMinutes: 60,
+      numberOfPeople: Math.max(1, targetStation.playersCapacity?.min || 1),
+      paymentStatus: 'unpaid',
+      notes: 'Manual booking via Equipment Inspector',
+    });
+    setManualDiscountType('none');
+    setManualDiscountValue(0);
+    setManualDiscountReason('');
+    setManualPaymentMethod('cash');
+    setManualError(null);
+
+    // 3. Immediately close the equipment inspector drawer so it is NOT left open behind the booking form
+    setSelectedStationForAvailability(null);
+
+    // 4. Navigate directly to manual booking form
+    setShowManualModal(true);
+  };
+
+  const handleOpenManualBookingForSlot = (slotStartTime: string, slotEndTime?: string) => {
+    if (!selectedStationForAvailability) return;
+    const targetStation = selectedStationForAvailability;
+    const targetDate = inspectorDate;
+
+    // 1. Stash context so we immediately return to this exact inspection view on save/cancel
+    setReturnToInspectorStation({
+      station: targetStation,
+      date: targetDate,
+    });
+
+    // Determine duration and calculated end time
+    let duration = 60;
+    let calculatedEnd = '15:00';
+    if (slotEndTime) {
+      const startM = timeToMins(slotStartTime);
+      const endM = timeToMins(slotEndTime);
+      duration = endM > startM ? endM - startM : 60;
+      calculatedEnd = slotEndTime;
+    } else {
+      const startM = timeToMins(slotStartTime);
+      const endM = (startM + 60) % 1440;
+      const h = String(Math.floor(endM / 60)).padStart(2, '0');
+      const m = String(endM % 60).padStart(2, '0');
+      calculatedEnd = `${h}:${m}`;
+    }
+
+    setManualForm({
+      customerName: '',
+      phone: '',
+      resourceId: targetStation.id,
+      date: targetDate,
+      startTime: slotStartTime,
+      endTime: calculatedEnd,
+      durationMinutes: duration,
+      numberOfPeople: Math.max(1, targetStation.playersCapacity?.min || 1),
+      paymentStatus: 'unpaid',
+      notes: `Manual booking via Equipment Inspector (${slotStartTime} slot)`,
+    });
+    setManualDiscountType('none');
+    setManualDiscountValue(0);
+    setManualDiscountReason('');
+    setManualPaymentMethod('cash');
+    setManualError(null);
+
+    // 2. Immediately close the equipment inspector drawer so it is NOT left open behind the booking form
+    setSelectedStationForAvailability(null);
+
+    // 3. Navigate directly to manual booking form
+    setShowManualModal(true);
+  };
+
+  const handleCancelManualBooking = () => {
+    setShowManualModal(false);
+    setManualError(null);
+    if (returnToInspectorStation) {
+      const { station, date } = returnToInspectorStation;
+      setSelectedStationForAvailability(station);
+      setInspectorDate(date);
+      loadStationAvailability(station.id, date);
+      if (typeof window !== 'undefined') {
+        window.history.replaceState(
+          null,
+          '',
+          `#/admin?adminTab=equipment&equipmentId=${encodeURIComponent(station.id)}&date=${encodeURIComponent(date)}`
+        );
+      }
+      setReturnToInspectorStation(null);
+    }
+  };
+
+  const handleSubmitManualBooking = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!manualForm.customerName || !manualForm.phone || !manualForm.resourceId) {
+      setManualError('Please fill in customer name, phone, and resource.');
+      return;
+    }
+
+    const { duration, price, valid } = getManualDurationAndPrice(
+      manualForm.resourceId,
+      manualForm.startTime,
+      manualForm.endTime,
+      manualForm.numberOfPeople
+    );
+
+    if (!valid || duration <= 0) {
+      setManualError('End time must be after start time.');
+      return;
+    }
+
+    // Calculate final price with discount
+    let discountAmount = 0;
+    if (manualDiscountType === 'percentage') {
+      discountAmount = Math.round((price * Math.min(100, Math.max(0, manualDiscountValue))) / 100);
+    } else if (manualDiscountType === 'fixed') {
+      discountAmount = Math.min(price, Math.max(0, Math.round(manualDiscountValue)));
+    }
+    const finalPrice = Math.max(0, price - discountAmount);
+
+    setManualSubmitting(true);
+    setManualError(null);
+    try {
+      await bookingApi.createManualBooking(passcode, {
+        ...manualForm,
+        durationMinutes: duration,
+        originalPrice: price,
+        totalAmount: finalPrice,
+        discountType: manualDiscountType,
+        discountValue: manualDiscountValue,
+        discountAmount,
+        discountReason: manualDiscountReason || undefined,
+        paymentMethod: manualPaymentMethod,
+      });
+      setShowManualModal(false);
+
+      // Return directly to the equipment inspection page for the same equipment
+      if (returnToInspectorStation) {
+        const { station, date } = returnToInspectorStation;
+        setSelectedStationForAvailability(station);
+        setInspectorDate(date);
+        await loadStationAvailability(station.id, date);
+        if (typeof window !== 'undefined') {
+          window.history.replaceState(
+            null,
+            '',
+            `#/admin?adminTab=equipment&equipmentId=${encodeURIComponent(station.id)}&date=${encodeURIComponent(date)}`
+          );
+        }
+        setSuccessMsg(`Booking created successfully for ${manualForm.customerName} on ${station.name}!`);
+        setReturnToInspectorStation(null);
+      } else {
+        setSuccessMsg(`Booking created successfully for ${manualForm.customerName}!`);
+      }
+
+      if (onRefreshData) onRefreshData();
+      setTimeout(() => setSuccessMsg(null), 4000);
+    } catch (err: any) {
+      setManualError(err.message || 'Slot conflict or booking error.');
+    } finally {
+      setManualSubmitting(false);
     }
   };
 
@@ -1586,6 +1857,15 @@ export const AdminEquipmentManager: React.FC<AdminEquipmentManagerProps> = ({ pa
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
+                    onClick={handleOpenManualBooking}
+                    className="px-3.5 py-1.5 rounded-xl bg-brand-gold/15 border border-brand-gold/50 text-brand-gold hover:bg-brand-gold hover:text-brand-dark font-mono text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-sm"
+                    title={`Create manual booking for ${selectedStationForAvailability.name}`}
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Manual Book</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => loadStationAvailability(selectedStationForAvailability.id, inspectorDate)}
                     disabled={inspectorLoading}
                     className="p-2 rounded-xl bg-brand-surface border border-brand-border text-brand-subtle hover:text-white hover:border-brand-blue/50 transition-all cursor-pointer"
@@ -1595,7 +1875,7 @@ export const AdminEquipmentManager: React.FC<AdminEquipmentManagerProps> = ({ pa
                   </button>
                   <button
                     type="button"
-                    onClick={() => setSelectedStationForAvailability(null)}
+                    onClick={handleCloseAvailabilityInspector}
                     className="p-2 rounded-xl bg-brand-surface border border-brand-border text-brand-subtle hover:text-white transition-all cursor-pointer"
                     title="Close schedule inspector"
                   >
@@ -1749,9 +2029,10 @@ export const AdminEquipmentManager: React.FC<AdminEquipmentManagerProps> = ({ pa
                       let statusStyle = 'bg-stone-800/40 border-stone-700/50 text-stone-400';
                       let statusLabel = 'Unavailable';
                       let icon = null;
+                      const isSlotAvailable = slot.status === 'available';
 
-                      if (slot.status === 'available') {
-                        statusStyle = 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20';
+                      if (isSlotAvailable) {
+                        statusStyle = 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20 hover:border-emerald-400 cursor-pointer hover:scale-[1.02] shadow-sm hover:shadow-emerald-950/40 ring-0 hover:ring-1 hover:ring-emerald-400/50 group';
                         statusLabel = 'Available';
                         icon = <Check className="w-3 h-3 text-emerald-400" />;
                       } else if (slot.status === 'playing') {
@@ -1771,17 +2052,34 @@ export const AdminEquipmentManager: React.FC<AdminEquipmentManagerProps> = ({ pa
                       return (
                         <div
                           key={`${slot.startTime}-${idx}`}
+                          onClick={() => {
+                            if (isSlotAvailable) {
+                              handleOpenManualBookingForSlot(slot.startTime, slot.endTime);
+                            }
+                          }}
                           className={`p-2.5 rounded-xl border text-xs flex flex-col justify-between transition-all ${statusStyle}`}
-                          title={slot.reason || statusLabel}
+                          title={isSlotAvailable ? `Click to quickly book ${slot.startTime} slot on this equipment` : (slot.reason || statusLabel)}
                         >
                           <div className="flex items-center justify-between font-mono font-bold text-[11px]">
                             <span>{slot.startTime}</span>
                             <span className="text-[10px] opacity-75">→ {slot.endTime}</span>
                           </div>
-                          <div className="flex items-center gap-1 mt-1.5 text-[10px] uppercase font-mono font-semibold">
-                            {icon}
-                            <span className="truncate">{statusLabel}</span>
-                          </div>
+                          {isSlotAvailable ? (
+                            <div className="flex items-center justify-between mt-1.5 text-[10px] font-mono font-semibold">
+                              <span className="flex items-center gap-1 text-emerald-300">
+                                {icon}
+                                <span>Free</span>
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/30 text-emerald-200 font-bold group-hover:bg-emerald-400 group-hover:text-black transition-all">
+                                + Book
+                              </span>
+                            </div>
+                          ) : (
+                            <div className="flex items-center gap-1 mt-1.5 text-[10px] uppercase font-mono font-semibold">
+                              {icon}
+                              <span className="truncate">{statusLabel}</span>
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -1806,6 +2104,7 @@ export const AdminEquipmentManager: React.FC<AdminEquipmentManagerProps> = ({ pa
                 ) : (
                   <div className="space-y-3">
                     {inspectorBookings.map((b) => {
+                      const dateStyle = getBookingDateStyle(b.date);
                       const isPlaying = b.status === 'active';
                       const isCompleted = b.status === 'completed';
                       const isConfirmed = b.status === 'confirmed';
@@ -1816,18 +2115,24 @@ export const AdminEquipmentManager: React.FC<AdminEquipmentManagerProps> = ({ pa
                           key={b.id}
                           className={`p-4 rounded-2xl border transition-all ${
                             isPlaying
-                              ? 'bg-purple-950/20 border-purple-500/50 shadow-md'
+                              ? 'bg-purple-950/20 border-purple-500/50 shadow-md ring-1 ring-purple-500/30'
                               : isCompleted
                               ? 'bg-brand-surface/40 border-brand-border/50 opacity-90'
                               : isCancelled
                               ? 'bg-stone-900/40 border-stone-800 text-stone-500'
-                              : 'bg-brand-surface border-brand-border/70 hover:border-brand-blue/50'
+                              : `${dateStyle.cardBorderClass} ${dateStyle.cardBgClass}`
                           }`}
                         >
                           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-2.5 border-b border-brand-border/40">
                             <div>
                               <div className="flex items-center gap-2 flex-wrap">
                                 <span className="font-bold text-white text-sm">{b.customerName}</span>
+                                <span
+                                  className={`text-[10px] font-mono uppercase px-2 py-0.5 rounded-full border font-bold flex items-center gap-1 ${dateStyle.badgeClass}`}
+                                >
+                                  <span className={`w-1.5 h-1.5 rounded-full ${dateStyle.dotColorClass}`} />
+                                  <span>{dateStyle.label}</span>
+                                </span>
                                 <span className={`text-[10px] font-mono uppercase px-2 py-0.5 rounded-full border font-bold ${
                                   isPlaying
                                     ? 'bg-purple-500/20 border-purple-500/50 text-purple-300 animate-pulse'
@@ -1871,6 +2176,12 @@ export const AdminEquipmentManager: React.FC<AdminEquipmentManagerProps> = ({ pa
                               <div className="font-bold font-mono text-white text-sm">
                                 ₹{b.totalAmount || (b as any).totalPrice || 0}
                               </div>
+                              {b.discountAmount && b.discountAmount > 0 && (
+                                <div className="text-[10px] font-mono text-emerald-400 font-semibold">
+                                  -₹{b.discountAmount} ({b.discountType === 'percentage' ? `${b.discountValue}%` : `₹${b.discountValue}`})
+                                  {b.discountReason ? ` • ${b.discountReason}` : ''}
+                                </div>
+                              )}
                               <span className={`text-[9px] uppercase font-mono font-bold px-1.5 py-0.5 rounded ${
                                 b.paymentStatus === 'paid'
                                   ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
@@ -1944,6 +2255,270 @@ export const AdminEquipmentManager: React.FC<AdminEquipmentManagerProps> = ({ pa
                 </span>
               </div>
             </div>
+
+            {/* Drawer Bottom Action Bar */}
+            <div className="p-4 px-6 border-t border-brand-border/70 bg-brand-surfaceElevated flex flex-col sm:flex-row items-center justify-between gap-3 text-xs shrink-0">
+              <div className="flex items-center gap-2 text-brand-subtle font-mono text-[11px]">
+                <ShieldCheck className="w-3.5 h-3.5 text-brand-gold" />
+                <span>
+                  Inspection Target: <code className="text-white font-bold">{selectedStationForAvailability.name}</code>
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={handleOpenManualBooking}
+                  className="px-4 py-2 rounded-xl bg-brand-gold/15 border border-brand-gold/50 text-brand-gold hover:bg-brand-gold hover:text-brand-dark font-mono text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-sm"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Manual Book This Station</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCloseAvailabilityInspector}
+                  className="px-4 py-2 rounded-xl bg-brand-surface border border-brand-border text-brand-subtle hover:text-brand-cream font-mono text-xs transition-all cursor-pointer"
+                >
+                  Close Inspector
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MANUAL BOOKING MODAL (SCOPED TO INSPECTED EQUIPMENT) */}
+      {showManualModal && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-brand-surface border border-brand-border rounded-3xl p-5 sm:p-8 max-w-lg w-full space-y-4 shadow-2xl relative max-h-[92vh] overflow-y-auto my-auto">
+            <div className="flex items-center justify-between pb-3 border-b border-brand-border">
+              <div>
+                <h3 className="font-serif text-xl font-bold text-brand-cream">
+                  Manual Booking
+                </h3>
+                <p className="text-xs font-mono text-brand-gold mt-0.5">
+                  Scoped to: {returnToInspectorStation?.station.name || resources.find(r => r.id === manualForm.resourceId)?.name || 'Equipment Station'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleCancelManualBooking}
+                className="text-brand-subtle hover:text-brand-cream p-1 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            {manualError && (
+              <div className="p-3 rounded-xl bg-red-950 border border-red-700 text-xs text-red-200">
+                {manualError}
+              </div>
+            )}
+
+            <form onSubmit={handleSubmitManualBooking} className="space-y-3.5 text-xs">
+              <div>
+                <label className="text-brand-subtle block mb-1">Customer Full Name *</label>
+                <input
+                  type="text"
+                  required
+                  value={manualForm.customerName}
+                  onChange={(e) => setManualForm({ ...manualForm, customerName: e.target.value })}
+                  placeholder="e.g. John Doe"
+                  className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3.5 py-2.5 text-brand-cream"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-brand-subtle block mb-1">Phone Number *</label>
+                  <input
+                    type="tel"
+                    required
+                    value={manualForm.phone}
+                    onChange={(e) => setManualForm({ ...manualForm, phone: e.target.value })}
+                    placeholder="10-digit mobile"
+                    className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3.5 py-2.5 text-brand-cream font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="text-brand-subtle block mb-1">Resource Station *</label>
+                  <select
+                    value={manualForm.resourceId}
+                    onChange={(e) => setManualForm({ ...manualForm, resourceId: e.target.value })}
+                    className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3.5 py-2.5 text-brand-cream font-medium"
+                  >
+                    {resources.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name} ({r.category.toUpperCase()})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {/* Timing Selectors: Start Time, End Time & Live Calculation */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="text-brand-subtle block mb-1">Booking Date *</label>
+                  <input
+                    type="date"
+                    required
+                    value={manualForm.date}
+                    onChange={(e) => setManualForm({ ...manualForm, date: e.target.value })}
+                    className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3 py-2 text-brand-cream font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="text-brand-subtle block mb-1">Start Time (24h) *</label>
+                  <input
+                    type="time"
+                    required
+                    value={manualForm.startTime}
+                    onChange={(e) => {
+                      const newStart = e.target.value;
+                      setManualForm((prev) => {
+                        const startM = timeToMins(newStart);
+                        const endM = timeToMins(prev.endTime);
+                        const dur = endM > startM ? endM - startM : (endM < startM ? (24 * 60 - startM) + endM : 0);
+                        return { ...prev, startTime: newStart, durationMinutes: dur > 0 ? dur : prev.durationMinutes };
+                      });
+                    }}
+                    className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3 py-2 text-brand-cream font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="text-brand-subtle block mb-1">End Time (24h) *</label>
+                  <input
+                    type="time"
+                    required
+                    value={manualForm.endTime}
+                    onChange={(e) => {
+                      const newEnd = e.target.value;
+                      setManualForm((prev) => {
+                        const startM = timeToMins(prev.startTime);
+                        const endM = timeToMins(newEnd);
+                        const dur = endM > startM ? endM - startM : (endM < startM ? (24 * 60 - startM) + endM : 0);
+                        return { ...prev, endTime: newEnd, durationMinutes: dur > 0 ? dur : prev.durationMinutes };
+                      });
+                    }}
+                    className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3 py-2 text-brand-cream font-mono"
+                  />
+                </div>
+              </div>
+
+              {/* Live Duration & Base Price Card */}
+              {(() => {
+                const preview = getManualDurationAndPrice(
+                  manualForm.resourceId,
+                  manualForm.startTime,
+                  manualForm.endTime,
+                  manualForm.numberOfPeople
+                );
+                const selectedRes = resources.find((r) => r.id === manualForm.resourceId);
+                const isPool = selectedRes?.category === 'pool';
+
+                return (
+                  <div className="space-y-3">
+                    <div className="p-3 rounded-2xl bg-brand-surfaceElevated/70 border border-brand-border flex items-center justify-between gap-3">
+                      <div>
+                        <div className="text-[11px] font-mono text-brand-subtle">
+                          Calculated Duration
+                        </div>
+                        <div className="text-sm font-bold font-mono text-brand-cream flex items-center gap-1.5 mt-0.5">
+                          <Clock className="w-3.5 h-3.5 text-brand-gold" />
+                          <span>{preview.valid ? preview.formattedDuration : 'Invalid Time Range'}</span>
+                          {preview.valid && (
+                            <span className="text-[11px] font-normal text-brand-subtle">
+                              ({preview.duration} mins)
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="text-right">
+                        <div className="text-[11px] font-mono text-brand-subtle">
+                          {isPool ? 'Pool Rate (₹4 / min)' : 'Base Rate'}
+                        </div>
+                        <div className="text-base font-bold font-mono text-brand-gold mt-0.5">
+                          ₹{preview.price}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Admin Discount Component */}
+                    <AdminDiscountSection
+                      originalPrice={preview.price}
+                      discountType={manualDiscountType}
+                      discountValue={manualDiscountValue}
+                      discountReason={manualDiscountReason}
+                      onChange={({ discountType, discountValue, discountReason }) => {
+                        setManualDiscountType(discountType);
+                        setManualDiscountValue(discountValue);
+                        setManualDiscountReason(discountReason);
+                      }}
+                    />
+                  </div>
+                );
+              })()}
+
+              {/* Payment Details */}
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-brand-subtle block mb-1">Payment Status</label>
+                  <select
+                    value={manualForm.paymentStatus}
+                    onChange={(e) => setManualForm({ ...manualForm, paymentStatus: e.target.value as any })}
+                    className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3 py-2 text-brand-cream font-medium"
+                  >
+                    <option value="unpaid">Unpaid</option>
+                    <option value="pending">Pending</option>
+                    <option value="paid">Paid</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="text-brand-subtle block mb-1">Payment Method</label>
+                  <select
+                    value={manualPaymentMethod}
+                    onChange={(e) => setManualPaymentMethod(e.target.value as any)}
+                    className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3 py-2 text-brand-cream font-medium"
+                  >
+                    <option value="cash">Cash at Counter</option>
+                    <option value="upi">UPI / QR Code</option>
+                    <option value="card">Card / POS</option>
+                    <option value="other">Other</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Admin Notes */}
+              <div>
+                <label className="text-brand-subtle block mb-1">Admin Notes (Optional)</label>
+                <input
+                  type="text"
+                  value={manualForm.notes}
+                  onChange={(e) => setManualForm({ ...manualForm, notes: e.target.value })}
+                  placeholder="Special instructions or staff notes"
+                  className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3 py-2 text-brand-cream text-xs"
+                />
+              </div>
+
+              <div className="pt-2 flex justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={handleCancelManualBooking}
+                  className="px-4 py-2.5 rounded-xl border border-brand-border text-brand-subtle hover:text-white transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={manualSubmitting}
+                  className="px-6 py-2.5 rounded-xl bg-brand-gold text-brand-dark font-bold uppercase tracking-wider hover:bg-brand-gold/90 transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  {manualSubmitting ? 'Creating...' : 'Confirm Booking'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

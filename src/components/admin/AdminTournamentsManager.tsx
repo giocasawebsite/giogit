@@ -3,6 +3,7 @@ import { useAdminLiveSync } from '../../hooks/useAdminLiveSync';
 import { Tournament, TournamentRegistration, TournamentResult, TournamentStatus, TournamentRegistrationStatus } from '../../types';
 import { arenaApi } from '../../services/arenaApi';
 import { compressImage } from '../../services/imageUploadService';
+import { getBookingDateStyle } from '../../utils/bookingDateCategory';
 import {
   Trophy,
   Users,
@@ -106,6 +107,19 @@ export const AdminTournamentsManager: React.FC<AdminTournamentsManagerProps> = (
       setRegSearch(highlightRef);
     }
   }, [highlightRef]);
+
+  // Auto-scroll target tournament registration into view
+  useEffect(() => {
+    if (highlightRef && view === 'registrations') {
+      const timer = setTimeout(() => {
+        const el = document.querySelector('[data-highlight-tournament-target="true"]');
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      }, 350);
+      return () => clearTimeout(timer);
+    }
+  }, [highlightRef, registrations, view]);
 
   // Results state
   const [resultsData, setResultsData] = useState<TournamentResult | null>(null);
@@ -481,10 +495,31 @@ export const AdminTournamentsManager: React.FC<AdminTournamentsManagerProps> = (
                 </tr>
               </thead>
               <tbody className="divide-y divide-brand-border/60">
-                {registrations.map((r) => (
-                  <tr key={r.id} className="hover:bg-brand-surfaceElevated/50 transition-colors">
+                {registrations.map((r) => {
+                  const isTarget = Boolean(
+                    highlightRef &&
+                    (r.registrationReference?.toLowerCase() === highlightRef.toLowerCase() ||
+                     r.id?.toLowerCase() === highlightRef.toLowerCase())
+                  );
+                  return (
+                  <tr
+                    key={r.id}
+                    data-highlight-tournament-target={isTarget ? 'true' : undefined}
+                    className={`transition-colors ${
+                      isTarget
+                        ? 'bg-brand-gold/15 border-l-4 border-l-brand-gold hover:bg-brand-gold/20'
+                        : 'hover:bg-brand-surfaceElevated/50'
+                    }`}
+                  >
                     <td className="py-3 px-4 font-bold text-brand-gold">
-                      {r.registrationReference}
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span>{r.registrationReference}</span>
+                        {isTarget && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] bg-brand-gold text-brand-dark font-bold uppercase tracking-wide">
+                            <Sparkles className="w-2.5 h-2.5 mr-0.5" /> Target
+                          </span>
+                        )}
+                      </div>
                     </td>
 
                     <td className="py-3 px-4">
@@ -567,7 +602,7 @@ export const AdminTournamentsManager: React.FC<AdminTournamentsManagerProps> = (
                       </div>
                     </td>
                   </tr>
-                ))}
+                ); })}
               </tbody>
             </table>
           </div>
@@ -1324,8 +1359,19 @@ export const AdminTournamentsManager: React.FC<AdminTournamentsManagerProps> = (
                   </td>
 
                   <td className="py-3.5 px-4">
-                    <span className="text-brand-cream block">{t.startDate}</span>
-                    <span className="text-brand-subtle text-[11px] block">{t.startTime} IST</span>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-brand-cream font-semibold">{t.startDate}</span>
+                      {(() => {
+                        const style = getBookingDateStyle(t.startDate);
+                        return (
+                          <span className={`text-[9px] font-mono px-1.5 py-0.2 rounded-full border font-bold flex items-center gap-1 ${style.badgeClass}`}>
+                            <span className={`w-1 h-1 rounded-full ${style.dotColorClass}`} />
+                            <span>{style.label}</span>
+                          </span>
+                        );
+                      })()}
+                    </div>
+                    <span className="text-brand-subtle text-[11px] block mt-0.5">{t.startTime} IST</span>
                   </td>
 
                   <td className="py-3.5 px-4">

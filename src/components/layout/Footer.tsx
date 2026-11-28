@@ -166,9 +166,28 @@ export const Footer: React.FC<FooterProps> = ({ onNavigate }) => {
                   className="text-brand-subtle hover:text-white flex items-start gap-2.5 group"
                 >
                   <MapPin className="w-4 h-4 text-brand-orange shrink-0 mt-0.5" />
-                  <span>
-                    {settings.addressLine1 || businessConfig.location.addressLine1}, {settings.city || businessConfig.location.city}, {settings.state || businessConfig.location.state}
-                  </span>
+                  <div className="flex flex-col text-xs leading-relaxed">
+                    <span className="font-medium text-brand-cream/90">
+                      {settings.addressLine1 || businessConfig.location.addressLine1}
+                    </span>
+                    {(settings.addressLine2 || businessConfig.location.addressLine2) && (
+                      <span className="text-brand-subtle">
+                        {settings.addressLine2 || businessConfig.location.addressLine2}
+                      </span>
+                    )}
+                    <span className="text-brand-subtle/80 text-[11px]">
+                      {[
+                        settings.city || businessConfig.location.city,
+                        settings.state || businessConfig.location.state,
+                        settings.pincode
+                      ].filter(Boolean).join(', ')}
+                    </span>
+                    {(settings.landmark || businessConfig.location.landmark) && (
+                      <span className="text-brand-orange/90 font-mono text-[10px] pt-0.5">
+                        Landmark: {settings.landmark || businessConfig.location.landmark}
+                      </span>
+                    )}
+                  </div>
                 </a>
               </li>
               <li>
@@ -209,7 +228,7 @@ export const Footer: React.FC<FooterProps> = ({ onNavigate }) => {
         {/* Oversized Brand Watermark Statement */}
         <div className="pt-12 pb-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-brand-muted border-b border-brand-border/30">
           <div>
-            <span className="text-white font-medium">GioCasa Hospitality</span> • Ayodhya, Uttar Pradesh, India
+            <span className="text-white font-medium">{settings.brandName || businessConfig.brandName} Hospitality</span> • {settings.city || businessConfig.location.city}, {settings.state || businessConfig.location.state}, {settings.country || businessConfig.location.country}
           </div>
           <div className="flex items-center gap-1 text-[11px]">
             <span>Eat. Play. Connect.</span>

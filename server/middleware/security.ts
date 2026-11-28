@@ -121,8 +121,63 @@ export function verifyPassword(plainText: string, storedHashOrPlain: string): bo
 //   single-device logouts are user-initiated from live sessions.
 // =========================================================================
 const ACCESS_TOKEN_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
-const REFRESH_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+export const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days (Persistent 30-day Admin Sessions)
 const SESSION_TTL_MS = ACCESS_TOKEN_TTL_MS; // Legacy alias
+
+/**
+ * Parses raw Cookie header string into key-value map.
+ * Dependency-free and fast.
+ */
+export function parseCookies(req: Request): Record<string, string> {
+  const cookieHeader = req.headers.cookie;
+  if (!cookieHeader) return {};
+  const cookies: Record<string, string> = {};
+  const pairs = cookieHeader.split(';');
+  for (const pair of pairs) {
+    const idx = pair.indexOf('=');
+    if (idx !== -1) {
+      const key = pair.slice(0, idx).trim();
+      const val = pair.slice(idx + 1).trim();
+      cookies[key] = decodeURIComponent(val);
+    }
+  }
+  return cookies;
+}
+
+/**
+ * Sets persistent, secure, HttpOnly refresh token cookie on response.
+ * Uses SameSite=None; Secure; Partitioned to ensure cross-origin cookie delivery
+ * between Netlify (frontend giocasa.in) and Render (backend giogit.onrender.com).
+ */
+export function setAdminRefreshCookie(res: Response, refreshToken: string, maxAgeMs = REFRESH_TOKEN_TTL_MS): void {
+  const maxAgeSec = Math.floor(maxAgeMs / 1000);
+  const cookieParts = [
+    `gio_admin_refresh=${encodeURIComponent(refreshToken)}`,
+    `Path=/api/admin`,
+    `Max-Age=${maxAgeSec}`,
+    'HttpOnly',
+    'Secure',
+    'SameSite=None',
+    'Partitioned',
+  ];
+  res.setHeader('Set-Cookie', cookieParts.join('; '));
+}
+
+/**
+ * Clears the persistent refresh token cookie on admin logout.
+ */
+export function clearAdminRefreshCookie(res: Response): void {
+  const cookieParts = [
+    'gio_admin_refresh=',
+    'Path=/api/admin',
+    'Max-Age=0',
+    'HttpOnly',
+    'Secure',
+    'SameSite=None',
+    'Partitioned',
+  ];
+  res.setHeader('Set-Cookie', cookieParts.join('; '));
+}
 
 // Denylist for explicit single-device logout: token -> expiry timestamp
 const tokenDenylist = new Map<string, number>();

@@ -1,18 +1,10 @@
 import { VerifiedGuestBooking, PaymentMethod, PaymentStatus } from '../types';
 import { buildApiUrl } from './apiConfig';
+import { adminAuthService } from './adminAuthService';
 
 class VerificationApiClient {
   private getHeaders(passcode?: string): HeadersInit {
-    const token =
-      (passcode && passcode.trim()) ||
-      (typeof sessionStorage !== 'undefined'
-        ? sessionStorage.getItem('giocasa_admin_token') ||
-          sessionStorage.getItem('giocasa_admin_passcode')
-        : '') ||
-      (typeof localStorage !== 'undefined'
-        ? localStorage.getItem('giocasa_admin_passcode')
-        : '') ||
-      '';
+    const token = (passcode && passcode.trim()) || adminAuthService.getToken() || '';
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',

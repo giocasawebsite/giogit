@@ -6,6 +6,7 @@ import { upcomingEvents } from '../data/eventsData';
 import { testimonialsData } from '../data/testimonialsData';
 import { useBookingModal } from '../context/BookingModalContext';
 import { useOrderCart } from '../context/OrderCartContext';
+import { useContactSettings } from '../context/ContactSettingsContext';
 import { SectionHeader } from '../components/ui/SectionHeader';
 import { DualFloorToggle } from '../components/shared/DualFloorToggle';
 import { PizzaFeatureCard } from '../components/shared/PizzaFeatureCard';
@@ -44,6 +45,7 @@ interface HomePageProps {
 export const HomePage: React.FC<HomePageProps> = ({ onNavigate }) => {
   const { openBookingModal } = useBookingModal();
   const { openDrawer } = useOrderCart();
+  const { settings } = useContactSettings();
 
   const [customizations, setCustomizations] = useState<Record<string, MenuCustomization>>({});
 
@@ -236,11 +238,11 @@ export const HomePage: React.FC<HomePageProps> = ({ onNavigate }) => {
                 </button>
 
                 <a
-                  href={`tel:${businessConfig.contact.phone}`}
+                  href={`tel:${settings.phone || businessConfig.contact.phone}`}
                   className="py-3.5 px-6 rounded-full bg-brand-dark/80 hover:bg-brand-dark border border-brand-border text-white font-semibold text-xs uppercase tracking-widest transition-all flex items-center gap-2 hover:border-brand-pink"
                 >
                   <Phone className="w-4 h-4 text-brand-pink" />
-                  <span>Call to Order: {businessConfig.contact.displayPhone}</span>
+                  <span>Call to Order: {settings.displayPhone || businessConfig.contact.displayPhone}</span>
                 </a>
               </div>
             </div>

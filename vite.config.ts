@@ -7,6 +7,7 @@ export default defineConfig(({ mode }) => {
   const apiTarget = env.VITE_API_TARGET || env.BACKEND_URL || 'http://localhost:5001';
 
   return {
+    base: '/',
     plugins: [react()],
     server: {
       proxy: {

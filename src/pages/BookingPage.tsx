@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { PageRoute } from '../types';
 import { bookingApi, GamingResource, TimeSlot } from '../services/bookingApi';
 import { useOrderCart } from '../context/OrderCartContext';
+import { useContactSettings } from '../context/ContactSettingsContext';
 import { businessConfig } from '../data/businessConfig';
 import { calculateBookingPrice, getPricingDescription } from '../utils/pricing';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -131,6 +132,7 @@ const DEFAULT_FALLBACK_RESOURCES: GamingResource[] = [
 
 export const BookingPage: React.FC<BookingPageProps> = ({ onNavigate, initialResourceId }) => {
   const { openDrawer } = useOrderCart();
+  const { settings } = useContactSettings();
 
   // Mode: 'booking' or 'lookup'
   const [activeTab, setActiveTab] = useState<'booking' | 'lookup'>('booking');
@@ -627,21 +629,38 @@ export const BookingPage: React.FC<BookingPageProps> = ({ onNavigate, initialRes
                     </div>
 
                     {/* Dynamic Category Filter Pills */}
-                    <div className="flex flex-wrap gap-1.5">
-                      {categoryPills.map((cat) => (
-                        <button
-                          key={cat.id}
-                          type="button"
-                          onClick={() => setSelectedCategory(cat.id)}
-                          className={`px-3 py-1.5 rounded-full text-[11px] font-mono tracking-wider transition-all ${
-                            selectedCategory === cat.id
-                              ? 'bg-brand-blue text-white font-bold shadow-md'
-                              : 'bg-brand-surfaceElevated border border-brand-border text-brand-muted hover:text-white'
-                          }`}
-                        >
-                          {cat.label}
-                        </button>
-                      ))}
+                    <div
+                      role="group"
+                      aria-label="Filter equipment by category"
+                      className="flex flex-wrap items-center gap-2 sm:gap-2.5"
+                    >
+                      {categoryPills.map((cat) => {
+                        const isSelected = selectedCategory === cat.id;
+                        return (
+                          <button
+                            key={cat.id}
+                            type="button"
+                            onClick={() => setSelectedCategory(cat.id)}
+                            aria-pressed={isSelected}
+                            className={`group relative inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 rounded-full text-xs font-mono font-semibold tracking-wide transition-all duration-200 cursor-pointer select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#D96B27] focus-visible:ring-offset-2 focus-visible:ring-offset-[#343233] ${
+                              isSelected
+                                ? 'bg-gradient-to-r from-[#B84D12] via-[#C85A17] to-[#D96B27] text-white font-bold border border-[#F98E4B] shadow-md shadow-[#C85A17]/35 ring-1 ring-[#F98E4B]/40 active:scale-[0.98]'
+                                : 'bg-[#524E4F] hover:bg-[#5E5A5B] active:bg-[#464243] active:scale-[0.98] border border-stone-500/60 hover:border-stone-400 text-[#F7F4F1] hover:text-white shadow-sm'
+                            }`}
+                          >
+                            {/* Selected state indicator dot */}
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full shrink-0 transition-all duration-200 ${
+                                isSelected
+                                  ? 'bg-white shadow-sm ring-2 ring-white/40 scale-110'
+                                  : 'bg-stone-300/40 group-hover:bg-amber-400/70'
+                              }`}
+                              aria-hidden="true"
+                            />
+                            <span>{cat.label}</span>
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
 
@@ -1408,7 +1427,7 @@ export const BookingPage: React.FC<BookingPageProps> = ({ onNavigate, initialRes
                   </button>
 
                   <a
-                    href={`https://wa.me/${businessConfig.contact.whatsappNumber}?text=${encodeURIComponent(
+                    href={`https://wa.me/${settings.whatsappNumber || businessConfig.contact.whatsappNumber}?text=${encodeURIComponent(
                       `Ciao GioCasa! I just booked station ${confirmedBooking.id} for ${confirmedBooking.date}. Can I ask about birthday/snack setups?`
                     )}`}
                     target="_blank"

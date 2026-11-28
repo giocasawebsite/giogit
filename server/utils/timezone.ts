@@ -113,17 +113,29 @@ export function getOperatingHours(_dateStr: string): {
 }
 
 /**
- * Checks whether two time intervals overlap.
- * Interval [startA, endA) and [startB, endB) overlap if and only if:
- * startA < endB && endA > startB
+ * Checks whether two time intervals overlap (with robust midnight-crossing support).
+ * Accepts minutes as numbers or 'HH:mm' strings.
  */
 export function doIntervalsOverlap(
-  startA: number,
-  endA: number,
-  startB: number,
-  endB: number
+  startA: number | string,
+  endA: number | string,
+  startB: number | string,
+  endB: number | string
 ): boolean {
-  return startA < endB && endA > startB;
+  const sANum = typeof startA === 'string' ? timeToMinutes(startA) : startA;
+  const eANum = typeof endA === 'string' ? timeToMinutes(endA) : endA;
+  const sBNum = typeof startB === 'string' ? timeToMinutes(startB) : startB;
+  const eBNum = typeof endB === 'string' ? timeToMinutes(endB) : endB;
+
+  const slicesA = eANum <= sANum ? [[sANum, 1440], [0, eANum]] : [[sANum, eANum]];
+  const slicesB = eBNum <= sBNum ? [[sBNum, 1440], [0, eBNum]] : [[sBNum, eBNum]];
+
+  for (const [sA, eA] of slicesA) {
+    for (const [sB, eB] of slicesB) {
+      if (sA < eB && eA > sB) return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -136,4 +148,35 @@ export function generateBookingId(): string {
     code += chars.charAt(Math.floor(Math.random() * chars.length));
   }
   return `GC-${code}`;
+}
+
+export type DayOfWeekAbbrev = 'sun' | 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat';
+
+/**
+ * Returns day of week ('sun'..'sat') for a 'YYYY-MM-DD' date string
+ */
+export function getDayOfWeekFromDate(dateStr: string): DayOfWeekAbbrev {
+  const [year, month, day] = dateStr.split('-').map(Number);
+  const d = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
+  const dayIndex = d.getUTCDay();
+  const map: DayOfWeekAbbrev[] = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+  return map[dayIndex];
+}
+
+/**
+ * Adds N days to a 'YYYY-MM-DD' string and returns the new 'YYYY-MM-DD' string
+ */
+export function addDaysToDate(dateStr: string, days: number): string {
+  const [year, month, day] = dateStr.split('-').map(Number);
+  const d = new Date(Date.UTC(year, month - 1, day + days, 12, 0, 0));
+  return d.toISOString().split('T')[0];
+}
+
+/**
+ * Checks if target 'YYYY-MM-DD' is on or after startDate and on or before endDate (if set)
+ */
+export function isDateInRange(dateStr: string, startDate: string, endDate?: string): boolean {
+  if (dateStr < startDate) return false;
+  if (endDate && dateStr > endDate) return false;
+  return true;
 }

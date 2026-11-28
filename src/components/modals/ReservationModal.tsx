@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useBookingModal } from '../../context/BookingModalContext';
 import { ReservationType, DiningReservation, EventReservation } from '../../types';
 import { businessConfig } from '../../data/businessConfig';
+import { useContactSettings } from '../../context/ContactSettingsContext';
 import { reservationApi } from '../../services/reservationApi';
 import { 
   X, 
@@ -28,6 +29,7 @@ import { PlayerRegistrationModal } from '../common/PlayerRegistrationModal';
 
 export const ReservationModal: React.FC = () => {
   const { isOpen, reservationType: initialType, closeBookingModal } = useBookingModal();
+  const { settings } = useContactSettings();
 
   // Mode: 'choice' | 'dining' | 'event'
   const [mode, setMode] = useState<'choice' | 'dining' | 'event'>('choice');
@@ -188,7 +190,7 @@ export const ReservationModal: React.FC = () => {
       });
 
       // WhatsApp link construction
-      const ownerNumber = businessConfig.contact.whatsappNumber || '919696028522';
+      const ownerNumber = settings.whatsappNumber || businessConfig.contact.whatsappNumber || '917376009646';
       const msg = 
 `🏛️ *GIOCASA AYODHYA — DINING RESERVATION* 🏛️
 -----------------------------------------
@@ -276,7 +278,7 @@ Please confirm availability for our table. Thank you!`;
       });
 
       // WhatsApp link construction
-      const ownerNumber = businessConfig.contact.whatsappNumber || '919696028522';
+      const ownerNumber = settings.whatsappNumber || businessConfig.contact.whatsappNumber || '917376009646';
       const msg = 
 `🎉 *GIOCASA AYODHYA — EVENT ENQUIRY* 🎉
 -----------------------------------------

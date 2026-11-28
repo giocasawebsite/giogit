@@ -1,5 +1,6 @@
 import React from 'react';
 import { businessConfig } from '../../data/businessConfig';
+import { useContactSettings } from '../../context/ContactSettingsContext';
 import {
   MapPin,
   Phone,
@@ -13,6 +14,19 @@ import {
 } from 'lucide-react';
 
 export const LocationMapCard: React.FC = () => {
+  const { settings } = useContactSettings();
+
+  const brandName = settings.brandName || businessConfig.brandName;
+  const addressLine1 = settings.addressLine1 || businessConfig.location.addressLine1;
+  const addressLine2 = settings.addressLine2 || businessConfig.location.addressLine2;
+  const landmark = settings.landmark || businessConfig.location.landmark;
+  const city = settings.city || businessConfig.location.city;
+  const state = settings.state || businessConfig.location.state;
+  const country = settings.country || businessConfig.location.country;
+  const pincode = settings.pincode || businessConfig.location.pincode;
+  const googleMapsUrl = settings.googleMapsUrl || businessConfig.location.googleMapsUrl;
+  const whatsappNumber = settings.whatsappNumber || businessConfig.contact.whatsappNumber;
+
   return (
     <div className="bg-brand-surface rounded-3xl border border-brand-border overflow-hidden shadow-2xl">
       <div className="grid grid-cols-1 lg:grid-cols-12">
@@ -27,10 +41,10 @@ export const LocationMapCard: React.FC = () => {
                 </span>
               </div>
               <h3 className="font-serif text-3xl sm:text-4xl font-bold text-brand-cream tracking-tight">
-                Find Your Way to GioCasa
+                Find Your Way to {brandName}
               </h3>
               <p className="text-brand-subtle text-sm font-light mt-2 leading-relaxed">
-                Located in the vibrant center of Ayodhya, featuring our 1st Floor Dine-in Restaurant & Slate Pool Table, and Basement High-Octane Gaming Arena.
+                Located in the vibrant center of {city}, featuring our 1st Floor Dine-in Restaurant & Slate Pool Table, and Basement High-Octane Gaming Arena.
               </p>
             </div>
 
@@ -38,16 +52,24 @@ export const LocationMapCard: React.FC = () => {
             <div className="space-y-2 p-4 rounded-2xl bg-brand-surfaceElevated border border-brand-border/60">
               <div className="flex items-start gap-3">
                 <MapPin className="w-5 h-5 text-brand-terracotta shrink-0 mt-0.5" />
-                <div className="text-xs space-y-0.5">
+                <div className="text-xs space-y-1">
                   <div className="text-brand-cream font-semibold text-sm">
-                    {businessConfig.brandName} • Ayodhya
+                    {brandName} • {city}
                   </div>
-                  <div className="text-brand-subtle">
-                    {businessConfig.location.addressLine1}, {businessConfig.location.addressLine2}
+                  <div className="text-brand-subtle leading-relaxed">
+                    <div>{addressLine1}</div>
+                    {addressLine2 && addressLine2 !== addressLine1 && (
+                      <div>{addressLine2}</div>
+                    )}
+                    <div className="text-brand-subtle/80 text-[11px]">
+                      {[city, state, pincode].filter(Boolean).join(', ')}
+                    </div>
                   </div>
-                  <div className="text-brand-gold font-mono text-[11px] pt-1">
-                    Landmark: {businessConfig.location.landmark}
-                  </div>
+                  {landmark && (
+                    <div className="text-brand-gold font-mono text-[11px] pt-0.5">
+                      Landmark: {landmark}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -89,7 +111,7 @@ export const LocationMapCard: React.FC = () => {
           {/* Action CTAs */}
           <div className="flex flex-wrap items-center gap-3 pt-6 border-t border-brand-border/40">
             <a
-              href={businessConfig.location.googleMapsUrl}
+              href={googleMapsUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="py-3 px-6 rounded-full bg-brand-terracotta hover:bg-brand-terracottaHover text-brand-cream font-semibold text-xs uppercase tracking-wider transition-all shadow-luxury-ember flex items-center gap-2"
@@ -99,13 +121,13 @@ export const LocationMapCard: React.FC = () => {
             </a>
 
             <a
-              href={`https://wa.me/${businessConfig.contact.whatsappNumber}`}
+              href={`https://wa.me/${whatsappNumber}`}
               target="_blank"
               rel="noopener noreferrer"
               className="py-3 px-5 rounded-full bg-brand-surfaceElevated hover:bg-brand-surface border border-brand-border text-brand-cream text-xs font-semibold uppercase tracking-wider flex items-center gap-2"
             >
               <MessageCircle className="w-4 h-4 text-emerald-400" />
-              <span>Chat Consierge</span>
+              <span>Chat Concierge</span>
             </a>
           </div>
         </div>
@@ -122,10 +144,10 @@ export const LocationMapCard: React.FC = () => {
 
             <div className="space-y-1">
               <div className="font-serif text-2xl font-bold text-brand-cream">
-                GioCasa Social House
+                {brandName} Social House
               </div>
               <div className="text-xs text-brand-gold font-mono uppercase tracking-widest">
-                Heart of Ayodhya • Uttar Pradesh
+                Heart of {city} • {state}
               </div>
               <p className="text-xs text-brand-subtle font-light pt-1">
                 2 Floors of Gastronomy & High-Speed Entertainment
@@ -133,7 +155,7 @@ export const LocationMapCard: React.FC = () => {
             </div>
 
             <a
-              href={businessConfig.location.googleMapsUrl}
+              href={googleMapsUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-brand-cream text-brand-dark text-xs font-bold uppercase tracking-wider hover:bg-brand-creamMuted transition-all shadow-lg"

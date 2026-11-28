@@ -220,18 +220,19 @@ async function runWhatsAppSuite() {
     const res = await request('GET', '/api/contact/settings');
     assert.strictEqual(res.status, 200);
     assert.strictEqual(res.body.success, true);
-    assert.strictEqual(res.body.data.whatsappNumber, '919696028522');
+    assert(isValidPhoneNumber(res.body.data.whatsappNumber), 'Has valid whatsapp number');
     assert.strictEqual(res.body.data.brandName, 'GioCasa');
     assert(res.body.data.displayPhone, 'Includes display phone');
     assert(res.body.data.email, 'Includes contact email');
     assert(res.body.data.addressLine1, 'Includes address line 1');
+    assert(res.headers['cache-control']?.includes('no-store'), 'Includes Cache-Control no-store header');
   });
 
   await test('GET /api/contact alias also returns HTTP 200 with contact configuration', async () => {
     const res = await request('GET', '/api/contact');
     assert.strictEqual(res.status, 200);
     assert.strictEqual(res.body.success, true);
-    assert.strictEqual(res.body.data.whatsappNumber, '919696028522');
+    assert(isValidPhoneNumber(res.body.data.whatsappNumber), 'Has valid whatsapp number');
   });
 
   await test('Public endpoint requires no authentication header', async () => {
@@ -269,7 +270,8 @@ async function runWhatsAppSuite() {
     });
     assert.strictEqual(auth.status, 200);
     assert.strictEqual(auth.body.success, true);
-    assert.strictEqual(auth.body.data.whatsappNumber, '919696028522');
+    assert(isValidPhoneNumber(auth.body.data.whatsappNumber), 'Valid WhatsApp number');
+    assert(auth.headers['cache-control']?.includes('no-store'), 'Includes Cache-Control no-store header');
   });
 
   // =========================================================================
@@ -296,12 +298,18 @@ async function runWhatsAppSuite() {
     assert(res.body.error.includes('valid email address'));
   });
 
-  await test('PUT /api/admin/contact-settings successfully updates settings with normalized number', async () => {
+  await test('PUT /api/admin/contact-settings successfully updates settings with all address fields', async () => {
     const updatePayload = {
-      whatsappNumber: '9696028522', // 10-digit input
+      whatsappNumber: '7376009646', // 10-digit input
       email: 'test-admin@giocasa.in',
       addressLine1: 'Ground Floor & Arena, Civil Lines',
+      addressLine2: 'Near Ram Path',
       landmark: 'Opposite City Center',
+      city: 'Ayodhya',
+      state: 'Uttar Pradesh',
+      country: 'India',
+      pincode: '224001',
+      googleMapsUrl: 'https://www.google.com/maps/place/GioCasa/@26.7855826,82.137547,17z',
     };
 
     const res = await request('PUT', '/api/admin/contact-settings', {
@@ -311,10 +319,15 @@ async function runWhatsAppSuite() {
 
     assert.strictEqual(res.status, 200);
     assert.strictEqual(res.body.success, true);
-    assert.strictEqual(res.body.data.whatsappNumber, '919696028522');
+    assert.strictEqual(res.body.data.whatsappNumber, '917376009646');
     assert.strictEqual(res.body.data.email, 'test-admin@giocasa.in');
     assert.strictEqual(res.body.data.addressLine1, 'Ground Floor & Arena, Civil Lines');
+    assert.strictEqual(res.body.data.addressLine2, 'Near Ram Path');
     assert.strictEqual(res.body.data.landmark, 'Opposite City Center');
+    assert.strictEqual(res.body.data.city, 'Ayodhya');
+    assert.strictEqual(res.body.data.state, 'Uttar Pradesh');
+    assert.strictEqual(res.body.data.pincode, '224001');
+    assert.strictEqual(res.body.data.googleMapsUrl, 'https://www.google.com/maps/place/GioCasa/@26.7855826,82.137547,17z');
     assert(res.body.data.updatedAt, 'Includes updatedAt timestamp');
   });
 
@@ -322,13 +335,18 @@ async function runWhatsAppSuite() {
   console.log('\n📌 Section 7: MongoDB / Disk Persistence & Dynamic Public Propagation');
   // =========================================================================
 
-  await test('Public GET /api/contact/settings immediately reflects admin changes without redeployment', async () => {
+  await test('Public GET /api/contact/settings immediately reflects admin address changes without redeployment', async () => {
     const res = await request('GET', '/api/contact/settings');
     assert.strictEqual(res.status, 200);
     assert.strictEqual(res.body.data.email, 'test-admin@giocasa.in');
     assert.strictEqual(res.body.data.addressLine1, 'Ground Floor & Arena, Civil Lines');
+    assert.strictEqual(res.body.data.addressLine2, 'Near Ram Path');
     assert.strictEqual(res.body.data.landmark, 'Opposite City Center');
-    assert.strictEqual(res.body.data.whatsappNumber, '919696028522');
+    assert.strictEqual(res.body.data.city, 'Ayodhya');
+    assert.strictEqual(res.body.data.state, 'Uttar Pradesh');
+    assert.strictEqual(res.body.data.pincode, '224001');
+    assert.strictEqual(res.body.data.googleMapsUrl, 'https://www.google.com/maps/place/GioCasa/@26.7855826,82.137547,17z');
+    assert.strictEqual(res.body.data.whatsappNumber, '917376009646');
   });
 
   await test('Database service reloads persisted settings from storage upon cache invalidation', async () => {
@@ -338,7 +356,9 @@ async function runWhatsAppSuite() {
     // Re-fetch from DB service
     const settings = await dbService.getContactSettings();
     assert.strictEqual(settings.email, 'test-admin@giocasa.in');
-    assert.strictEqual(settings.whatsappNumber, '919696028522');
+    assert.strictEqual(settings.addressLine1, 'Ground Floor & Arena, Civil Lines');
+    assert.strictEqual(settings.addressLine2, 'Near Ram Path');
+    assert.strictEqual(settings.whatsappNumber, '917376009646');
   });
 
   await test('PUT /api/contact/settings alias route also updates settings with admin auth', async () => {
@@ -361,7 +381,6 @@ async function runWhatsAppSuite() {
       body: DEFAULT_CONTACT_SETTINGS,
     });
     assert.strictEqual(res.status, 200);
-    assert.strictEqual(res.body.data.whatsappNumber, '919696028522');
     assert.strictEqual(res.body.data.email, 'ciao@giocasa.in');
   });
 

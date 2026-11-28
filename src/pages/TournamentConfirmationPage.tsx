@@ -41,7 +41,11 @@ export const TournamentConfirmationPage: React.FC<TournamentConfirmationPageProp
       setLoading(true);
       setError(null);
       try {
-        const storedPasscode = localStorage.getItem('giocasa_admin_passcode') || undefined;
+        const storedPasscode =
+          localStorage.getItem('giocasa_admin_token') ||
+          sessionStorage.getItem('giocasa_admin_token') ||
+          localStorage.getItem('giocasa_admin_passcode') ||
+          undefined;
         const res = await arenaApi.getRegistrationConfirmation(slug, registrationId, token, storedPasscode);
         setData(res);
       } catch (err: any) {

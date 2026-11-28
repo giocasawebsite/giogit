@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { DiningReservation, EventReservation, ReservationStatus } from '../../types';
 import { reservationApi } from '../../services/reservationApi';
+import { getBookingDateStyle } from '../../utils/bookingDateCategory';
 import {
   Utensils,
   PartyPopper,
@@ -54,7 +55,31 @@ export const AdminReservationsManager: React.FC<AdminReservationsManagerProps> =
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>(() => highlightRef || '');
   const [dateFilter, setDateFilter] = useState<string>('');
+  const [startDateFilter, setStartDateFilter] = useState<string>('');
+  const [endDateFilter, setEndDateFilter] = useState<string>('');
   const [actionError, setActionError] = useState<string | null>(null);
+
+  const handleSetToday = () => {
+    const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    setStartDateFilter(today);
+    setEndDateFilter(today);
+    setDateFilter('');
+  };
+
+  const handleSetYesterday = () => {
+    const d = new Date();
+    d.setDate(d.getDate() - 1);
+    const yesterday = d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    setStartDateFilter(yesterday);
+    setEndDateFilter(yesterday);
+    setDateFilter('');
+  };
+
+  const handleClearDates = () => {
+    setStartDateFilter('');
+    setEndDateFilter('');
+    setDateFilter('');
+  };
 
   useEffect(() => {
     if (initialSubTab) setActiveSubTab(initialSubTab);
@@ -63,6 +88,19 @@ export const AdminReservationsManager: React.FC<AdminReservationsManagerProps> =
   useEffect(() => {
     if (highlightRef) setSearchQuery(highlightRef);
   }, [highlightRef]);
+
+  // Auto-scroll target reservation into view
+  useEffect(() => {
+    if (highlightRef) {
+      const timer = setTimeout(() => {
+        const el = document.querySelector('[data-highlight-target="true"]');
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      }, 350);
+      return () => clearTimeout(timer);
+    }
+  }, [highlightRef, diningList, eventList, activeSubTab]);
 
   // Notes editing state
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
@@ -80,6 +118,8 @@ export const AdminReservationsManager: React.FC<AdminReservationsManagerProps> =
       const data = await reservationApi.getAdminDiningReservations(passcode, {
         status: statusFilter,
         date: dateFilter,
+        startDate: startDateFilter,
+        endDate: endDateFilter,
         search: searchQuery
       });
       setDiningList(data.reservations || []);
@@ -89,7 +129,7 @@ export const AdminReservationsManager: React.FC<AdminReservationsManagerProps> =
     } finally {
       setLoadingDining(false);
     }
-  }, [passcode, statusFilter, dateFilter, searchQuery]);
+  }, [passcode, statusFilter, dateFilter, startDateFilter, endDateFilter, searchQuery]);
 
   // Fetch Event Reservations
   const fetchEvents = useCallback(async () => {
@@ -99,6 +139,8 @@ export const AdminReservationsManager: React.FC<AdminReservationsManagerProps> =
       const data = await reservationApi.getAdminEventReservations(passcode, {
         status: statusFilter,
         date: dateFilter,
+        startDate: startDateFilter,
+        endDate: endDateFilter,
         search: searchQuery
       });
       setEventList(data.reservations || []);
@@ -108,7 +150,7 @@ export const AdminReservationsManager: React.FC<AdminReservationsManagerProps> =
     } finally {
       setLoadingEvents(false);
     }
-  }, [passcode, statusFilter, dateFilter, searchQuery]);
+  }, [passcode, statusFilter, dateFilter, startDateFilter, endDateFilter, searchQuery]);
 
   useEffect(() => {
     if (activeSubTab === 'dining') {
@@ -331,23 +373,65 @@ export const AdminReservationsManager: React.FC<AdminReservationsManagerProps> =
             </select>
           </div>
 
-          {/* Date Filter */}
-          <input
-            type="date"
-            value={dateFilter}
-            onChange={e => setDateFilter(e.target.value)}
-            className="bg-brand-dark border border-brand-border rounded-lg px-2.5 py-1.5 text-xs text-brand-cream focus:outline-none focus:border-brand-gold"
-            title="Filter by reservation date"
-          />
+          {/* Date Range & Shortcut Filters */}
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <div className="flex items-center gap-1 bg-brand-dark border border-brand-border rounded-lg px-2 py-1">
+              <span className="text-[10px] font-mono text-brand-subtle uppercase">From</span>
+              <input
+                type="date"
+                value={startDateFilter}
+                onChange={e => {
+                  setStartDateFilter(e.target.value);
+                  setDateFilter('');
+                }}
+                className="bg-transparent text-xs text-brand-cream font-mono focus:outline-none"
+                title="Filter reservations from date"
+              />
+            </div>
 
-          {(dateFilter || searchQuery || statusFilter !== 'all') && (
+            <div className="flex items-center gap-1 bg-brand-dark border border-brand-border rounded-lg px-2 py-1">
+              <span className="text-[10px] font-mono text-brand-subtle uppercase">To</span>
+              <input
+                type="date"
+                value={endDateFilter}
+                onChange={e => {
+                  setEndDateFilter(e.target.value);
+                  setDateFilter('');
+                }}
+                className="bg-transparent text-xs text-brand-cream font-mono focus:outline-none"
+                title="Filter reservations to date"
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={handleSetToday}
+              className={`px-2 py-1 rounded-md text-xs font-mono transition-colors ${
+                startDateFilter === new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }) &&
+                endDateFilter === new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+                  ? 'bg-brand-gold text-brand-dark font-bold'
+                  : 'bg-brand-dark border border-brand-border text-brand-subtle hover:text-brand-cream'
+              }`}
+            >
+              Today
+            </button>
+            <button
+              type="button"
+              onClick={handleSetYesterday}
+              className="px-2 py-1 rounded-md bg-brand-dark border border-brand-border text-brand-subtle hover:text-brand-cream text-xs font-mono transition-colors"
+            >
+              Yesterday
+            </button>
+          </div>
+
+          {(dateFilter || startDateFilter || endDateFilter || searchQuery || statusFilter !== 'all') && (
             <button
               onClick={() => {
-                setDateFilter('');
+                handleClearDates();
                 setSearchQuery('');
                 setStatusFilter('all');
               }}
-              className="text-[11px] text-brand-subtle hover:text-white underline px-1"
+              className="text-[11px] text-red-400 hover:text-red-300 underline px-1"
             >
               Reset
             </button>
@@ -376,10 +460,23 @@ export const AdminReservationsManager: React.FC<AdminReservationsManagerProps> =
               </p>
             </div>
           ) : (
-            diningList.map(res => (
+            diningList.map(res => {
+              const isTarget = Boolean(
+                highlightRef &&
+                (res.referenceCode?.toLowerCase() === highlightRef.toLowerCase() ||
+                 res.reference?.toLowerCase() === highlightRef.toLowerCase() ||
+                 res.id?.toLowerCase() === highlightRef.toLowerCase())
+              );
+              const dateStyle = getBookingDateStyle(res.date);
+              return (
               <div
                 key={res.id}
-                className="bg-brand-surface border border-brand-border rounded-2xl p-4 sm:p-5 hover:border-brand-orange/40 transition-all space-y-4 shadow-lg"
+                data-highlight-target={isTarget ? 'true' : undefined}
+                className={`bg-brand-surface border rounded-2xl p-4 sm:p-5 transition-all space-y-4 shadow-lg ${
+                  isTarget
+                    ? 'border-brand-gold ring-2 ring-brand-gold/70 bg-brand-surfaceElevated shadow-brand-gold/20'
+                    : `${dateStyle.cardBorderClass} ${dateStyle.cardBgClass}`
+                }`}
               >
                 <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 border-b border-brand-border/60 pb-3">
                   <div className="space-y-1">
@@ -387,6 +484,17 @@ export const AdminReservationsManager: React.FC<AdminReservationsManagerProps> =
                       <span className="font-mono text-xs font-bold px-2 py-0.5 rounded-md bg-brand-orange/15 text-brand-orange border border-brand-orange/30">
                         #{res.referenceCode}
                       </span>
+                      <span
+                        className={`text-[10px] font-mono uppercase px-2 py-0.5 rounded-full border font-bold flex items-center gap-1 ${dateStyle.badgeClass}`}
+                      >
+                        <span className={`w-1.5 h-1.5 rounded-full ${dateStyle.dotColorClass}`} />
+                        <span>{dateStyle.label}</span>
+                      </span>
+                      {isTarget && (
+                        <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-brand-gold text-brand-dark uppercase tracking-wide flex items-center gap-1 shadow-sm">
+                          <Sparkles className="w-3 h-3" /> Target Reservation
+                        </span>
+                      )}
                       <span
                         className={`text-[10px] font-mono uppercase font-bold px-2 py-0.5 rounded-full border ${
                           res.status === 'pending'
@@ -506,9 +614,12 @@ export const AdminReservationsManager: React.FC<AdminReservationsManagerProps> =
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                   <div className="p-2.5 rounded-xl bg-brand-dark/50 border border-brand-border/60">
                     <span className="text-[10px] text-brand-subtle block uppercase font-mono">Date</span>
-                    <span className="font-semibold text-brand-cream flex items-center gap-1 mt-0.5">
+                    <span className="font-semibold text-brand-cream flex items-center gap-1.5 mt-0.5">
                       <Calendar className="w-3.5 h-3.5 text-brand-orange" />
-                      {res.date}
+                      <span>{res.date}</span>
+                      <span className={`text-[10px] font-mono px-1.5 py-0.2 rounded-full ${dateStyle.badgeClass}`}>
+                        {dateStyle.label}
+                      </span>
                     </span>
                   </div>
 
@@ -593,7 +704,7 @@ export const AdminReservationsManager: React.FC<AdminReservationsManagerProps> =
                   </span>
                 </div>
               </div>
-            ))
+            ); })
           )
         ) : (
           /* EVENT ENQUIRIES LIST */
@@ -606,10 +717,23 @@ export const AdminReservationsManager: React.FC<AdminReservationsManagerProps> =
               </p>
             </div>
           ) : (
-            eventList.map(ev => (
+            eventList.map(ev => {
+              const isTarget = Boolean(
+                highlightRef &&
+                (ev.referenceCode?.toLowerCase() === highlightRef.toLowerCase() ||
+                 ev.reference?.toLowerCase() === highlightRef.toLowerCase() ||
+                 ev.id?.toLowerCase() === highlightRef.toLowerCase())
+              );
+              const dateStyle = getBookingDateStyle(ev.date);
+              return (
               <div
                 key={ev.id}
-                className="bg-brand-surface border border-brand-border rounded-2xl p-4 sm:p-5 hover:border-emerald-500/40 transition-all space-y-4 shadow-lg"
+                data-highlight-target={isTarget ? 'true' : undefined}
+                className={`bg-brand-surface border rounded-2xl p-4 sm:p-5 transition-all space-y-4 shadow-lg ${
+                  isTarget
+                    ? 'border-brand-gold ring-2 ring-brand-gold/70 bg-brand-surfaceElevated shadow-brand-gold/20'
+                    : `${dateStyle.cardBorderClass} ${dateStyle.cardBgClass}`
+                }`}
               >
                 <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 border-b border-brand-border/60 pb-3">
                   <div className="space-y-1">
@@ -617,6 +741,17 @@ export const AdminReservationsManager: React.FC<AdminReservationsManagerProps> =
                       <span className="font-mono text-xs font-bold px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
                         #{ev.referenceCode}
                       </span>
+                      <span
+                        className={`text-[10px] font-mono uppercase px-2 py-0.5 rounded-full border font-bold flex items-center gap-1 ${dateStyle.badgeClass}`}
+                      >
+                        <span className={`w-1.5 h-1.5 rounded-full ${dateStyle.dotColorClass}`} />
+                        <span>{dateStyle.label}</span>
+                      </span>
+                      {isTarget && (
+                        <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-brand-gold text-brand-dark uppercase tracking-wide flex items-center gap-1 shadow-sm">
+                          <Sparkles className="w-3 h-3" /> Target Enquiry
+                        </span>
+                      )}
                       <span
                         className={`text-[10px] font-mono uppercase font-bold px-2 py-0.5 rounded-full border ${
                           ev.status === 'pending'
@@ -733,9 +868,12 @@ export const AdminReservationsManager: React.FC<AdminReservationsManagerProps> =
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                   <div className="p-2.5 rounded-xl bg-brand-dark/50 border border-brand-border/60">
                     <span className="text-[10px] text-brand-subtle block uppercase font-mono">Date</span>
-                    <span className="font-semibold text-brand-cream flex items-center gap-1 mt-0.5">
+                    <span className="font-semibold text-brand-cream flex items-center gap-1.5 mt-0.5">
                       <Calendar className="w-3.5 h-3.5 text-emerald-400" />
-                      {ev.date}
+                      <span>{ev.date}</span>
+                      <span className={`text-[10px] font-mono px-1.5 py-0.2 rounded-full ${dateStyle.badgeClass}`}>
+                        {dateStyle.label}
+                      </span>
                     </span>
                   </div>
 
@@ -835,7 +973,7 @@ export const AdminReservationsManager: React.FC<AdminReservationsManagerProps> =
                   </span>
                 </div>
               </div>
-            ))
+            ); })
           )
         )}
       </div>

@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
 import { useOrderCart } from '../../context/OrderCartContext';
+import { useContactSettings } from '../../context/ContactSettingsContext';
 import { businessConfig } from '../../data/businessConfig';
 import { menuData } from '../../data/menuData';
 import { 
@@ -20,6 +21,7 @@ import {
 } from 'lucide-react';
 
 export const QuickOrderDrawer: React.FC = () => {
+  const { settings } = useContactSettings();
   const {
     cart,
     isDrawerOpen,
@@ -335,11 +337,11 @@ export const QuickOrderDrawer: React.FC = () => {
               </a>
 
               <a
-                href={`tel:${businessConfig.contact.phone}`}
+                href={`tel:${settings.phone || businessConfig.contact.phone}`}
                 className="w-full py-2 px-3 rounded-full bg-brand-surface border border-brand-border text-brand-subtle hover:text-brand-cream font-medium text-[11px] uppercase tracking-wider flex items-center justify-center gap-1.5"
               >
                 <Phone className="w-3 h-3 text-brand-gold" />
-                <span>Or Call to Order: {businessConfig.contact.displayPhone}</span>
+                <span>Or Call to Order: {settings.displayPhone || businessConfig.contact.displayPhone}</span>
               </a>
             </div>
           </div>

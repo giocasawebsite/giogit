@@ -12,6 +12,9 @@ const router = Router();
  */
 router.get(['/settings', '/'], async (_req: Request, res: Response) => {
   try {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
     const settings = await dbService.getContactSettings();
     return res.json({
       success: true,

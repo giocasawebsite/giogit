@@ -19,6 +19,7 @@ import {
   Info
 } from 'lucide-react';
 import { businessConfig } from '../../data/businessConfig';
+import { useContactSettings } from '../../context/ContactSettingsContext';
 import { WinnersButton } from '../ui/WinnersButton';
 import { PlayerIdentityModal } from '../common/PlayerIdentityModal';
 
@@ -37,6 +38,7 @@ export const Navbar: React.FC<NavbarProps> = ({ currentPage, onNavigate }) => {
 
   const { openBookingModal } = useBookingModal();
   const { totalItems, openDrawer } = useOrderCart();
+  const { settings } = useContactSettings();
 
   useEffect(() => {
     let ticking = false;
@@ -590,16 +592,26 @@ export const Navbar: React.FC<NavbarProps> = ({ currentPage, onNavigate }) => {
               {/* Drawer Bottom Footer with Safe Area Inset */}
               <div className="px-5 py-3 border-t border-brand-border/40 bg-brand-surface/40 pb-[max(1.1rem,env(safe-area-inset-bottom))] shrink-0">
                 <div className="flex items-center justify-between text-[11px] text-brand-subtle">
-                  <span className="flex items-center gap-1.5">
-                    <MapPin className="w-3.5 h-3.5 text-brand-orange shrink-0" />
-                    <span>Civil Lines, Ayodhya</span>
-                  </span>
                   <a
-                    href={`tel:${businessConfig.contact.phone}`}
-                    className="flex items-center gap-1 text-white hover:text-brand-pink font-mono"
+                    href={settings.googleMapsUrl || businessConfig.location.googleMapsUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex items-center gap-1.5 hover:text-brand-cream transition-colors max-w-[62%] truncate"
+                    title={`${settings.addressLine1 || 'Civil Lines'}, ${settings.city || 'Ayodhya'}`}
+                  >
+                    <MapPin className="w-3.5 h-3.5 text-brand-orange shrink-0" />
+                    <span className="truncate">
+                      {settings.addressLine1
+                        ? `${settings.addressLine1}, ${settings.city || 'Ayodhya'}`
+                        : 'Civil Lines, Ayodhya'}
+                    </span>
+                  </a>
+                  <a
+                    href={`tel:${settings.phone || businessConfig.contact.phone}`}
+                    className="flex items-center gap-1 text-white hover:text-brand-pink font-mono shrink-0"
                   >
                     <Phone className="w-3 h-3 text-brand-pink shrink-0" />
-                    <span>{businessConfig.contact.displayPhone}</span>
+                    <span>{settings.displayPhone || businessConfig.contact.displayPhone}</span>
                   </a>
                 </div>
               </div>

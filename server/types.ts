@@ -100,6 +100,17 @@ export interface BookingAuditLog {
   details?: Record<string, any>;
 }
 
+export interface BookingDiscountAudit {
+  appliedBy: string;
+  previousTotal: number;
+  newTotal: number;
+  discountAmount: number;
+  discountType: 'percentage' | 'fixed' | 'none';
+  discountValue: number;
+  reason?: string;
+  timestamp: string;
+}
+
 export interface Booking {
   id: string; // 'GC-XXXXXX'
   customerName: string;
@@ -115,7 +126,15 @@ export interface Booking {
   durationMinutes: number;
   numberOfPeople: number;
   totalAmount: number;
+  originalPrice?: number; // Base calculated cost before discounts
   originalAmount?: number; // Initial booking cost before extensions
+  discountType?: 'percentage' | 'fixed' | 'none';
+  discountValue?: number;
+  discountAmount?: number;
+  discountReason?: string;
+  discountAppliedBy?: string;
+  discountAppliedAt?: string;
+  discountHistory?: BookingDiscountAudit[];
   extensionAmount?: number; // Total confirmed extension payments
   extensions?: BookingExtension[];
   payments?: BookingPayment[]; // Individual payment installments & extensions
@@ -144,6 +163,53 @@ export interface Booking {
   updatedAt: string; // ISO string
   source: 'web' | 'admin' | 'phone';
   playerId?: string;
+  recurringScheduleId?: string;
+  isRecurring?: boolean;
+  attendanceStatus?: 'scheduled' | 'arrived' | 'not_coming' | 'skipped' | 'cancelled';
+  occurrenceDate?: string;
+  cancellationReason?: string;
+}
+
+export type RecurringFrequencyType = 'daily' | 'selected_days' | 'custom_weekly';
+export type DayOfWeek = 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat' | 'sun';
+export type RecurringScheduleStatus = 'active' | 'paused' | 'ended';
+
+export interface RecurringScheduleOccurrenceAction {
+  date: string; // 'YYYY-MM-DD'
+  action: 'arrived' | 'not_coming' | 'skipped' | 'cancelled' | 'released' | 'custom_edited';
+  actionAt: string; // ISO string
+  bookingId?: string;
+  adminNotes?: string;
+}
+
+export interface RecurringCustomerSchedule {
+  id: string; // e.g. 'REC-K92X1'
+  customerName: string;
+  phone: string;
+  resourceId: string;
+  resourceName: string;
+  startTime: string; // 'HH:MM'
+  endTime: string; // 'HH:MM'
+  durationMinutes: number;
+  frequency: RecurringFrequencyType;
+  selectedDays: DayOfWeek[]; // e.g. ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
+  startDate: string; // 'YYYY-MM-DD'
+  endDate?: string; // 'YYYY-MM-DD' optional
+  agreedPrice: number;
+  discountType?: 'percentage' | 'fixed' | 'none';
+  discountValue?: number;
+  discountAmount?: number;
+  notes?: string;
+  status: RecurringScheduleStatus; // 'active' | 'paused' | 'ended'
+  createdAt: string;
+  updatedAt: string;
+  lastGeneratedDate?: string;
+  occurrenceActions?: RecurringScheduleOccurrenceAction[];
+  history?: {
+    timestamp: string;
+    action: string;
+    details?: string;
+  }[];
 }
 
 export type SlotStatus = 'available' | 'booked' | 'playing' | 'unavailable';
@@ -177,11 +243,30 @@ export interface ExtendBookingRequest {
 
 export interface AdminBookingFilter {
   date?: string;
+  startDate?: string;
+  endDate?: string;
   resourceId?: string;
   category?: ResourceCategory;
   status?: BookingStatus;
   paymentStatus?: PaymentStatus;
   search?: string;
+}
+
+export interface AdminNotificationRecord {
+  id: string; // e.g. 'notif_1732645892_abc123'
+  type: 'booking' | 'dining' | 'event' | 'tournament';
+  referenceId: string; // e.g. 'GC-BSJHPB', 'GDR-2F61D0', 'GER-2BEBBE', 'GCA-ESF2-6AE0'
+  title: string;
+  customerName: string;
+  details: string; // Resource name / table preference / event type
+  date: string;
+  time: string;
+  duration?: string;
+  amount?: number;
+  status: string; // 'Confirmed', 'Pending', etc.
+  isRead: boolean;
+  createdAt: string; // ISO string
+  readAt?: string;
 }
 
 // ==========================================

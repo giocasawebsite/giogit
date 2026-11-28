@@ -21,7 +21,10 @@ export interface RouteParams {
   registrationId?: string;
   token?: string;
   resourceId?: string;
-  adminTab?: 'overview' | 'verify' | 'games' | 'tournaments' | 'tournament-new' | 'tournament-edit' | 'tournament-registrations' | 'tournament-results' | 'hall-of-fame' | 'players' | 'contact' | 'equipment' | 'reservations' | 'media' | 'hero';
+  equipmentId?: string;
+  stationId?: string;
+  date?: string;
+  adminTab?: 'overview' | 'verify' | 'games' | 'tournaments' | 'tournament-new' | 'tournament-edit' | 'tournament-registrations' | 'tournament-results' | 'hall-of-fame' | 'players' | 'contact' | 'equipment' | 'reservations' | 'media' | 'hero' | 'recurring' | 'regular-customers';
   adminSubTab?: 'directory' | 'profile' | 'segments' | 'loyalty' | 'referrals' | 'reminders';
   adminTournamentId?: string;
   adminPlayerId?: string;
@@ -774,6 +777,17 @@ export interface BookingPayment {
   idempotencyKey?: string;
 }
 
+export interface BookingDiscountAudit {
+  appliedBy: string;
+  previousTotal: number;
+  newTotal: number;
+  discountAmount: number;
+  discountType: 'percentage' | 'fixed' | 'none';
+  discountValue: number;
+  reason?: string;
+  timestamp: string;
+}
+
 export interface Booking {
   id: string;
   customerName: string;
@@ -790,7 +804,15 @@ export interface Booking {
   numberOfPeople?: number;
   totalAmount?: number;
   totalPrice?: number;
+  originalPrice?: number;
   originalAmount?: number;
+  discountType?: 'percentage' | 'fixed' | 'none';
+  discountValue?: number;
+  discountAmount?: number;
+  discountReason?: string;
+  discountAppliedBy?: string;
+  discountAppliedAt?: string;
+  discountHistory?: BookingDiscountAudit[];
   extensionAmount?: number;
   extensions?: BookingExtension[];
   payments?: BookingPayment[];
@@ -818,6 +840,53 @@ export interface Booking {
   source?: 'web' | 'admin' | 'phone';
   createdAt: string;
   playerId?: string;
+  recurringScheduleId?: string;
+  isRecurring?: boolean;
+  attendanceStatus?: 'scheduled' | 'arrived' | 'not_coming' | 'skipped' | 'cancelled';
+  occurrenceDate?: string;
+  cancellationReason?: string;
+}
+
+export type RecurringFrequencyType = 'daily' | 'selected_days' | 'custom_weekly';
+export type DayOfWeek = 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat' | 'sun';
+export type RecurringScheduleStatus = 'active' | 'paused' | 'ended';
+
+export interface RecurringScheduleOccurrenceAction {
+  date: string; // 'YYYY-MM-DD'
+  action: 'arrived' | 'not_coming' | 'skipped' | 'cancelled' | 'released' | 'custom_edited';
+  actionAt: string; // ISO string
+  bookingId?: string;
+  adminNotes?: string;
+}
+
+export interface RecurringCustomerSchedule {
+  id: string; // e.g. 'REC-K92X1'
+  customerName: string;
+  phone: string;
+  resourceId: string;
+  resourceName: string;
+  startTime: string; // 'HH:MM'
+  endTime: string; // 'HH:MM'
+  durationMinutes: number;
+  frequency: RecurringFrequencyType;
+  selectedDays: DayOfWeek[]; // e.g. ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
+  startDate: string; // 'YYYY-MM-DD'
+  endDate?: string; // 'YYYY-MM-DD' optional
+  agreedPrice: number;
+  discountType?: 'percentage' | 'fixed' | 'none';
+  discountValue?: number;
+  discountAmount?: number;
+  notes?: string;
+  status: RecurringScheduleStatus; // 'active' | 'paused' | 'ended'
+  createdAt: string;
+  updatedAt: string;
+  lastGeneratedDate?: string;
+  occurrenceActions?: RecurringScheduleOccurrenceAction[];
+  history?: {
+    timestamp: string;
+    action: string;
+    details?: string;
+  }[];
 }
 
 export type SlotStatus = 'available' | 'booked' | 'playing' | 'unavailable';

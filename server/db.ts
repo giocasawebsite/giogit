@@ -1,4 +1,4 @@
-import { MongoClient, Db, Collection } from 'mongodb';
+import { MongoClient, Db, Collection, ObjectId } from 'mongodb';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -42,10 +42,15 @@ import {
   HeroSlide,
   WebsiteImageItem,
   WebsiteImageSectionId,
+  AdminNotificationRecord,
+  RecurringCustomerSchedule,
+  RecurringScheduleStatus,
+  RecurringScheduleOccurrenceAction,
+  DayOfWeek,
 } from './types';
 import { cloudinaryService } from './services/cloudinary';
 import { normalizeWhatsAppNumber, formatReadablePhone, DEFAULT_WHATSAPP_NUMBER, DEFAULT_DISPLAY_PHONE } from './utils/phone';
-import { timeToMinutes, doIntervalsOverlap, getNowInKolkata } from './utils/timezone';
+import { timeToMinutes, minutesToTime, doIntervalsOverlap, getNowInKolkata, addDaysToDate, getDayOfWeekFromDate, isDateInRange, generateBookingId } from './utils/timezone';
 import { calculateBookingPrice } from './utils/pricing';
 import { INITIAL_TOURNAMENTS, INITIAL_TOURNAMENT_RESULTS, INITIAL_HALL_OF_FAME } from './initialTournaments';
 import { INITIAL_HERO_SLIDES } from './initialHeroSlides';
@@ -166,8 +171,8 @@ export const INITIAL_RESOURCES: GamingResource[] = [
     category: 'pool',
     zoneId: 'hotshot-pool',
     floorLocation: '1st Floor',
-    ratePerHour: 200,
-    minDurationMinutes: 30,
+    ratePerHour: 240,
+    minDurationMinutes: 15,
     maxDurationMinutes: 180,
     playersCapacity: { min: 2, max: 6 },
     active: true,
@@ -183,8 +188,8 @@ export const INITIAL_RESOURCES: GamingResource[] = [
     category: 'pool',
     zoneId: 'hotshot-pool',
     floorLocation: '1st Floor',
-    ratePerHour: 200,
-    minDurationMinutes: 30,
+    ratePerHour: 240,
+    minDurationMinutes: 15,
     maxDurationMinutes: 180,
     playersCapacity: { min: 2, max: 6 },
     active: true,
@@ -600,7 +605,7 @@ export const DEFAULT_CONTACT_SETTINGS: ContactSettings = {
   state: 'Uttar Pradesh',
   country: 'India',
   pincode: '224001',
-  googleMapsUrl: 'https://maps.google.com/?q=Ayodhya+Uttar+Pradesh',
+  googleMapsUrl: 'https://www.google.com/maps/place/GioCasa/@26.7855826,82.137547,17z/data=!3m1!4b1!4m6!3m5!1s0x399a07adf7b3c24f:0x8bea469861706a3d!8m2!3d26.7855778!4d82.1401219!16s%2Fg%2F11zgr_h13g?entry=ttu&g_ep=EgoyMDI2MTExMC4wIKXMDSoASAFQAw%3D%3D',
   instagramHandle: '@giocasa.ayodhya',
   instagramUrl: 'https://www.instagram.com/giocasacafe/',
 };
@@ -631,10 +636,12 @@ class DatabaseService {
   private fileDiningReservations: DiningReservation[] = [];
   private fileEventReservations: EventReservation[] = [];
   private filePushSubscriptions: AdminPushSubscription[] = [];
+  private fileAdminNotifications: AdminNotificationRecord[] = [];
   private fileMenuCustomizations: MenuCustomization[] = [];
   private fileGalleryItems: GalleryItem[] = [];
   private fileHeroSlides: HeroSlide[] = [];
   private fileWebsiteImages: WebsiteImageItem[] = [];
+  private fileRecurringSchedules: RecurringCustomerSchedule[] = [];
 
   private bookingsFilePath = path.join(DATA_DIR, 'bookings.json');
   private resourcesFilePath = path.join(DATA_DIR, 'resources.json');
@@ -653,10 +660,12 @@ class DatabaseService {
   private diningReservationsFilePath = path.join(DATA_DIR, 'dining_reservations.json');
   private eventReservationsFilePath = path.join(DATA_DIR, 'event_reservations.json');
   private pushSubscriptionsFilePath = path.join(DATA_DIR, 'admin_push_subscriptions.json');
+  private adminNotificationsFilePath = path.join(DATA_DIR, 'admin_notifications.json');
   private menuCustomizationsFilePath = path.join(DATA_DIR, 'menu_customizations.json');
   private galleryItemsFilePath = path.join(DATA_DIR, 'gallery_items.json');
   private heroSlidesFilePath = path.join(DATA_DIR, 'hero_slides.json');
   private websiteImagesFilePath = path.join(DATA_DIR, 'website_images.json');
+  private recurringSchedulesFilePath = path.join(DATA_DIR, 'recurring_schedules.json');
   private settingsFilePath = path.join(DATA_DIR, 'settings.json');
   private cachedAdminPasscode: string | null = null;
   private cachedContactSettings: ContactSettings | null = null;
@@ -801,6 +810,8 @@ class DatabaseService {
           await bookingsCol.createIndex({ resourceId: 1, date: 1, startTime: 1, endTime: 1 });
           await bookingsCol.createIndex({ phone: 1 });
           await bookingsCol.createIndex({ status: 1 });
+          await bookingsCol.createIndex({ recurringScheduleId: 1 });
+          await bookingsCol.createIndex({ attendanceStatus: 1 });
         })(),
         (async () => {
           const resourcesCol = db.collection<GamingResource>('resources');
@@ -856,6 +867,12 @@ class DatabaseService {
                 { $set: { name: '8 Ball Table 2' } }
               );
             }
+
+            // Ensure all pool tables are updated to exact ₹4/min rate (₹240/hr, min 15m)
+            await resourcesCol.updateMany(
+              { category: 'pool' },
+              { $set: { ratePerHour: 240, minDurationMinutes: 15 } }
+            );
           }
         })(),
         (async () => {
@@ -992,6 +1009,72 @@ class DatabaseService {
           await pushCol.createIndex({ endpoint: 1 }, { unique: true });
         })(),
         (async () => {
+          const notifsCol = db.collection<AdminNotificationRecord>('admin_notifications');
+          await notifsCol.createIndex({ id: 1 }, { unique: true });
+          await notifsCol.createIndex({ referenceId: 1 }, { unique: true });
+          await notifsCol.createIndex({ createdAt: -1 });
+          await notifsCol.createIndex({ isRead: 1 });
+          const notifCount = await notifsCol.countDocuments();
+          if (notifCount === 0) {
+            const recentBookings = await db.collection<Booking>('bookings').find({}).sort({ createdAt: -1 }).limit(15).toArray();
+            const recentDining = await db.collection<DiningReservation>('dining_reservations').find({}).sort({ createdAt: -1 }).limit(10).toArray();
+            const recentEvents = await db.collection<EventReservation>('event_reservations').find({}).sort({ createdAt: -1 }).limit(10).toArray();
+            const initialNotifs: AdminNotificationRecord[] = [];
+            for (const b of recentBookings) {
+              initialNotifs.push({
+                id: `notif-bk-${b.id}`,
+                type: 'booking',
+                referenceId: b.id,
+                title: 'GioCasa — New Gaming Booking',
+                customerName: b.customerName,
+                details: b.resourceName || 'Gaming Station',
+                date: b.date,
+                time: b.endTime ? `${b.startTime} – ${b.endTime}` : (b.startTime || ''),
+                duration: `${b.durationMinutes || 60}m`,
+                amount: b.totalAmount || 0,
+                status: b.status || 'Confirmed',
+                isRead: true,
+                createdAt: b.createdAt || new Date().toISOString(),
+              });
+            }
+            for (const d of recentDining) {
+              const ref = d.reference || (d as any).referenceCode || d.id;
+              initialNotifs.push({
+                id: `notif-dr-${ref}`,
+                type: 'dining',
+                referenceId: ref,
+                title: 'GioCasa — New Dining Reservation',
+                customerName: d.customerName,
+                details: `${d.guests} Guests • ${d.tablePreference || 'Indoor Dining'}`,
+                date: d.date,
+                time: d.time,
+                status: d.status || 'Pending',
+                isRead: true,
+                createdAt: d.createdAt || new Date().toISOString(),
+              });
+            }
+            for (const ev of recentEvents) {
+              const ref = ev.reference || (ev as any).referenceCode || ev.id;
+              initialNotifs.push({
+                id: `notif-ev-${ref}`,
+                type: 'event',
+                referenceId: ref,
+                title: 'GioCasa — New Event Enquiry',
+                customerName: ev.customerName,
+                details: `${ev.eventType || 'Celebration'} • ${ev.guests} Guests`,
+                date: ev.date,
+                time: ev.time,
+                status: ev.status || 'Pending',
+                isRead: true,
+                createdAt: ev.createdAt || new Date().toISOString(),
+              });
+            }
+            if (initialNotifs.length > 0) {
+              await notifsCol.insertMany(initialNotifs);
+            }
+          }
+        })(),
+        (async () => {
           const menuCol = db.collection<MenuCustomization>('menu_customizations');
           await menuCol.createIndex({ menuItemId: 1 }, { unique: true });
           await menuCol.createIndex({ isFeatured: 1 });
@@ -1011,6 +1094,32 @@ class DatabaseService {
           if (count === 0) {
             await heroCol.insertMany(INITIAL_HERO_SLIDES);
           }
+        })(),
+        (async () => {
+          const websiteImagesCol = db.collection<WebsiteImageItem>('website_images');
+          await websiteImagesCol.createIndex({ id: 1 }, { unique: true });
+          await websiteImagesCol.createIndex({ section: 1 });
+          await websiteImagesCol.createIndex({ usageId: 1 });
+          const count = await websiteImagesCol.countDocuments();
+          if (count === 0) {
+            await websiteImagesCol.insertMany(INITIAL_WEBSITE_IMAGES);
+            console.log(`[SEED] Seeded ${INITIAL_WEBSITE_IMAGES.length} initial website images into MongoDB`);
+          } else {
+            // Upsert any missing initial items so all section slots exist in DB
+            for (const img of INITIAL_WEBSITE_IMAGES) {
+              const existing = await websiteImagesCol.findOne({ id: img.id });
+              if (!existing) {
+                await websiteImagesCol.insertOne(img);
+              }
+            }
+          }
+        })(),
+        (async () => {
+          const recCol = db.collection<RecurringCustomerSchedule>('recurring_schedules');
+          await recCol.createIndex({ id: 1 }, { unique: true });
+          await recCol.createIndex({ status: 1 });
+          await recCol.createIndex({ resourceId: 1 });
+          await recCol.createIndex({ phone: 1 });
         })(),
       ]);
 
@@ -1212,6 +1321,15 @@ class DatabaseService {
         this.savePushSubscriptionsToFile();
       }
 
+      // Load Admin In-App Notifications
+      if (fs.existsSync(this.adminNotificationsFilePath)) {
+        const raw = fs.readFileSync(this.adminNotificationsFilePath, 'utf-8');
+        this.fileAdminNotifications = JSON.parse(raw);
+      } else {
+        this.fileAdminNotifications = [];
+        this.saveAdminNotificationsToFile();
+      }
+
       // Load Menu Customizations
       if (fs.existsSync(this.menuCustomizationsFilePath)) {
         const raw = fs.readFileSync(this.menuCustomizationsFilePath, 'utf-8');
@@ -1247,6 +1365,15 @@ class DatabaseService {
         this.fileWebsiteImages = [...INITIAL_WEBSITE_IMAGES];
         this.saveWebsiteImagesToFile();
       }
+
+      // Load Recurring Schedules
+      if (fs.existsSync(this.recurringSchedulesFilePath)) {
+        const raw = fs.readFileSync(this.recurringSchedulesFilePath, 'utf-8');
+        this.fileRecurringSchedules = JSON.parse(raw);
+      } else {
+        this.fileRecurringSchedules = [];
+        this.saveRecurringSchedulesToFile();
+      }
     } catch (err) {
       console.error('Error reading fallback JSON stores:', err);
       this.fileResources = [...INITIAL_RESOURCES];
@@ -1269,6 +1396,15 @@ class DatabaseService {
       this.fileGalleryItems = [];
       this.fileHeroSlides = [...INITIAL_HERO_SLIDES];
       this.fileWebsiteImages = [...INITIAL_WEBSITE_IMAGES];
+      this.fileRecurringSchedules = [];
+    }
+  }
+
+  private saveRecurringSchedulesToFile(): void {
+    try {
+      fs.writeFileSync(this.recurringSchedulesFilePath, JSON.stringify(this.fileRecurringSchedules, null, 2), 'utf-8');
+    } catch (err) {
+      console.error('Error saving recurring schedules to file:', err);
     }
   }
 
@@ -1309,6 +1445,14 @@ class DatabaseService {
       fs.writeFileSync(this.pushSubscriptionsFilePath, JSON.stringify(this.filePushSubscriptions, null, 2), 'utf-8');
     } catch (err) {
       console.error('Error saving push subscriptions to file:', err);
+    }
+  }
+
+  private saveAdminNotificationsToFile(): void {
+    try {
+      fs.writeFileSync(this.adminNotificationsFilePath, JSON.stringify(this.fileAdminNotifications, null, 2), 'utf-8');
+    } catch (err) {
+      console.error('Error saving admin notifications to file:', err);
     }
   }
 
@@ -1867,7 +2011,15 @@ class DatabaseService {
 
     if (this.isMongoConnected && this.db) {
       const query: any = {};
-      if (filter?.date) query.date = filter.date;
+      if (filter?.startDate && filter?.endDate) {
+        query.date = { $gte: filter.startDate, $lte: filter.endDate };
+      } else if (filter?.startDate) {
+        query.date = { $gte: filter.startDate };
+      } else if (filter?.endDate) {
+        query.date = { $lte: filter.endDate };
+      } else if (filter?.date) {
+        query.date = filter.date;
+      }
       if (filter?.resourceId) query.resourceId = filter.resourceId;
       if (filter?.category) query.category = filter.category;
       if (filter?.status) query.status = filter.status;
@@ -1879,7 +2031,15 @@ class DatabaseService {
       bookings = await this.db.collection<Booking>('bookings').find(query).sort({ date: -1, startTime: 1 }).toArray();
     } else {
       bookings = [...this.fileBookings];
-      if (filter?.date) bookings = bookings.filter((b) => b.date === filter.date);
+      if (filter?.startDate && filter?.endDate) {
+        bookings = bookings.filter((b) => b.date >= filter.startDate! && b.date <= filter.endDate!);
+      } else if (filter?.startDate) {
+        bookings = bookings.filter((b) => b.date >= filter.startDate!);
+      } else if (filter?.endDate) {
+        bookings = bookings.filter((b) => b.date <= filter.endDate!);
+      } else if (filter?.date) {
+        bookings = bookings.filter((b) => b.date === filter.date);
+      }
       if (filter?.resourceId) bookings = bookings.filter((b) => b.resourceId === filter.resourceId);
       if (filter?.category) bookings = bookings.filter((b) => b.category === filter.category);
       if (filter?.status) bookings = bookings.filter((b) => b.status === filter.status);
@@ -1988,6 +2148,23 @@ class DatabaseService {
     }
 
     return { hasConflict: false };
+  }
+
+  /**
+   * Helper to check whether a time slot is available on a resource for given date and duration.
+   */
+  async isSlotAvailable(
+    resourceId: string,
+    date: string,
+    startTime: string,
+    durationMinutes: number,
+    excludeBookingId?: string
+  ): Promise<boolean> {
+    const startMins = timeToMinutes(startTime);
+    const endMins = startMins + durationMinutes;
+    const endTime = minutesToTime(endMins);
+    const { hasConflict } = await this.checkConflict(resourceId, date, startTime, endTime, excludeBookingId);
+    return !hasConflict;
   }
 
   /**
@@ -2295,7 +2472,8 @@ class DatabaseService {
   }
 
   async deleteBooking(id: string): Promise<boolean> {
-    const rawId = (id || '').trim();
+    if (!id) return false;
+    const rawId = id.trim();
     const cleanId = rawId.toUpperCase();
     if (this.isMongoConnected && this.db) {
       const res = await this.db.collection<Booking>('bookings').deleteOne({
@@ -2305,7 +2483,7 @@ class DatabaseService {
     } else {
       const initialLen = this.fileBookings.length;
       this.fileBookings = this.fileBookings.filter(
-        (b) => b.id !== cleanId && b.id !== rawId && b.id.toLowerCase() !== rawId.toLowerCase()
+        (b) => b && b.id && b.id !== cleanId && b.id !== rawId && b.id.toLowerCase() !== rawId.toLowerCase()
       );
       if (this.fileBookings.length !== initialLen) {
         this.saveBookingsToFile();
@@ -2913,11 +3091,19 @@ class DatabaseService {
     return reservation;
   }
 
-  async getDiningReservations(filter?: { status?: string; date?: string; search?: string }): Promise<DiningReservation[]> {
+  async getDiningReservations(filter?: { status?: string; date?: string; startDate?: string; endDate?: string; search?: string }): Promise<DiningReservation[]> {
     if (this.isMongoConnected && this.db) {
       const query: any = {};
       if (filter?.status && filter.status !== 'all') query.status = filter.status;
-      if (filter?.date) query.date = filter.date;
+      if (filter?.startDate && filter?.endDate) {
+        query.date = { $gte: filter.startDate, $lte: filter.endDate };
+      } else if (filter?.startDate) {
+        query.date = { $gte: filter.startDate };
+      } else if (filter?.endDate) {
+        query.date = { $lte: filter.endDate };
+      } else if (filter?.date) {
+        query.date = filter.date;
+      }
       if (filter?.search) {
         const regex = new RegExp(filter.search, 'i');
         query.$or = [{ customerName: regex }, { phone: regex }, { reference: regex }, { id: regex }];
@@ -2927,7 +3113,15 @@ class DatabaseService {
     }
     let list = [...this.fileDiningReservations];
     if (filter?.status && filter.status !== 'all') list = list.filter((r) => r.status === filter.status);
-    if (filter?.date) list = list.filter((r) => r.date === filter.date);
+    if (filter?.startDate && filter?.endDate) {
+      list = list.filter((r) => r.date >= filter.startDate! && r.date <= filter.endDate!);
+    } else if (filter?.startDate) {
+      list = list.filter((r) => r.date >= filter.startDate!);
+    } else if (filter?.endDate) {
+      list = list.filter((r) => r.date <= filter.endDate!);
+    } else if (filter?.date) {
+      list = list.filter((r) => r.date === filter.date);
+    }
     if (filter?.search) {
       const s = filter.search.toLowerCase();
       list = list.filter((r) => r.customerName.toLowerCase().includes(s) || r.phone.includes(s) || r.reference.toLowerCase().includes(s) || r.id.toLowerCase().includes(s));
@@ -2935,11 +3129,19 @@ class DatabaseService {
     return list.map(r => ({ ...r, reference: r.reference || (r as any).referenceCode, referenceCode: (r as any).referenceCode || r.reference })).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
-  async getEventReservations(filter?: { status?: string; date?: string; search?: string }): Promise<EventReservation[]> {
+  async getEventReservations(filter?: { status?: string; date?: string; startDate?: string; endDate?: string; search?: string }): Promise<EventReservation[]> {
     if (this.isMongoConnected && this.db) {
       const query: any = {};
       if (filter?.status && filter.status !== 'all') query.status = filter.status;
-      if (filter?.date) query.date = filter.date;
+      if (filter?.startDate && filter?.endDate) {
+        query.date = { $gte: filter.startDate, $lte: filter.endDate };
+      } else if (filter?.startDate) {
+        query.date = { $gte: filter.startDate };
+      } else if (filter?.endDate) {
+        query.date = { $lte: filter.endDate };
+      } else if (filter?.date) {
+        query.date = filter.date;
+      }
       if (filter?.search) {
         const regex = new RegExp(filter.search, 'i');
         query.$or = [{ customerName: regex }, { phone: regex }, { reference: regex }, { eventType: regex }, { id: regex }];
@@ -2949,7 +3151,15 @@ class DatabaseService {
     }
     let list = [...this.fileEventReservations];
     if (filter?.status && filter.status !== 'all') list = list.filter((r) => r.status === filter.status);
-    if (filter?.date) list = list.filter((r) => r.date === filter.date);
+    if (filter?.startDate && filter?.endDate) {
+      list = list.filter((r) => r.date >= filter.startDate! && r.date <= filter.endDate!);
+    } else if (filter?.startDate) {
+      list = list.filter((r) => r.date >= filter.startDate!);
+    } else if (filter?.endDate) {
+      list = list.filter((r) => r.date <= filter.endDate!);
+    } else if (filter?.date) {
+      list = list.filter((r) => r.date === filter.date);
+    }
     if (filter?.search) {
       const s = filter.search.toLowerCase();
       list = list.filter((r) => r.customerName.toLowerCase().includes(s) || r.phone.includes(s) || r.reference.toLowerCase().includes(s) || r.eventType.toLowerCase().includes(s) || r.id.toLowerCase().includes(s));
@@ -3208,6 +3418,110 @@ class DatabaseService {
       sub.lastUsedAt = nowIso;
       this.savePushSubscriptionsToFile();
     }
+  }
+
+  // =========================================================================
+  // ADMIN IN-APP NOTIFICATIONS
+  // =========================================================================
+
+  async createAdminNotification(notif: Partial<AdminNotificationRecord> & { referenceId: string; title: string; customerName: string; details: string; type: AdminNotificationRecord['type'] }): Promise<void> {
+    const record: AdminNotificationRecord = {
+      id: notif.id || `notif_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      type: notif.type,
+      referenceId: notif.referenceId,
+      title: notif.title,
+      customerName: notif.customerName,
+      details: notif.details,
+      date: notif.date || getNowInKolkata().dateStr,
+      time: notif.time || getNowInKolkata().timeStr,
+      duration: notif.duration,
+      amount: notif.amount,
+      isRead: notif.isRead ?? false,
+      createdAt: notif.createdAt || new Date().toISOString(),
+    };
+    if (this.isMongoConnected && this.db) {
+      try {
+        await this.db.collection<AdminNotificationRecord>('admin_notifications').updateOne(
+          { referenceId: record.referenceId },
+          { $setOnInsert: record },
+          { upsert: true }
+        );
+      } catch (err) {
+        console.warn('Could not insert admin notification to MongoDB:', err);
+      }
+    }
+    const exists = this.fileAdminNotifications.some((n) => n.referenceId === record.referenceId);
+    if (!exists) {
+      this.fileAdminNotifications.unshift(record);
+      this.fileAdminNotifications = this.fileAdminNotifications.slice(0, 100);
+      this.saveAdminNotificationsToFile();
+    }
+  }
+
+  async getAdminNotifications(limit: number = 50): Promise<{ notifications: AdminNotificationRecord[]; unreadCount: number }> {
+    let notifications: AdminNotificationRecord[] = [];
+    let unreadCount = 0;
+
+    if (this.isMongoConnected && this.db) {
+      const col = this.db.collection<AdminNotificationRecord>('admin_notifications');
+      notifications = await col.find({}).sort({ createdAt: -1 }).limit(limit).toArray();
+      unreadCount = await col.countDocuments({ isRead: false });
+    } else {
+      notifications = [...this.fileAdminNotifications]
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .slice(0, limit);
+      unreadCount = notifications.filter((n) => !n.isRead).length;
+    }
+
+    return { notifications, unreadCount };
+  }
+
+  async markAdminNotificationRead(id: string): Promise<boolean> {
+    const nowIso = new Date().toISOString();
+    if (this.isMongoConnected && this.db) {
+      const res = await this.db.collection<AdminNotificationRecord>('admin_notifications').updateOne(
+        { $or: [{ id }, { referenceId: id }] },
+        { $set: { isRead: true, readAt: nowIso } }
+      );
+      return res.modifiedCount > 0;
+    }
+    const notif = this.fileAdminNotifications.find((n) => n.id === id || n.referenceId === id);
+    if (notif) {
+      notif.isRead = true;
+      notif.readAt = nowIso;
+      this.saveAdminNotificationsToFile();
+      return true;
+    }
+    return false;
+  }
+
+  async markAllAdminNotificationsRead(): Promise<number> {
+    const nowIso = new Date().toISOString();
+    if (this.isMongoConnected && this.db) {
+      const res = await this.db.collection<AdminNotificationRecord>('admin_notifications').updateMany(
+        { isRead: false },
+        { $set: { isRead: true, readAt: nowIso } }
+      );
+      return res.modifiedCount;
+    }
+    let count = 0;
+    for (const n of this.fileAdminNotifications) {
+      if (!n.isRead) {
+        n.isRead = true;
+        n.readAt = nowIso;
+        count++;
+      }
+    }
+    if (count > 0) this.saveAdminNotificationsToFile();
+    return count;
+  }
+
+  async clearAdminNotifications(): Promise<void> {
+    if (this.isMongoConnected && this.db) {
+      await this.db.collection<AdminNotificationRecord>('admin_notifications').deleteMany({});
+    }
+    this.fileAdminNotifications = [];
+    this.saveAdminNotificationsToFile();
   }
 
   // =========================================================================
@@ -5487,8 +5801,9 @@ class DatabaseService {
 
     for (const b of validBookings) {
       if (b.paymentStatus === 'paid') {
-        const orig = b.originalAmount !== undefined ? b.originalAmount : b.totalAmount;
-        originalBookingsSpend += (orig || 0);
+        // Points and spend must be calculated from actual amount paid, never undiscounted original price
+        const initialPaid = Math.max(0, (b.totalAmount || 0) - (b.extensionAmount || 0));
+        originalBookingsSpend += initialPaid;
       }
       if (Array.isArray(b.extensions)) {
         for (const ext of b.extensions) {
@@ -5583,8 +5898,9 @@ class DatabaseService {
 
     for (const b of validBookings) {
       if (b.paymentStatus === 'paid') {
-        const orig = b.originalAmount !== undefined ? b.originalAmount : b.totalAmount;
-        originalBookingSpend += (orig || 0);
+        // Points and spend must be calculated from actual amount paid, never undiscounted original price
+        const initialPaid = Math.max(0, (b.totalAmount || 0) - (b.extensionAmount || 0));
+        originalBookingSpend += initialPaid;
       }
       if (Array.isArray(b.extensions)) {
         for (const ext of b.extensions) {
@@ -8074,21 +8390,70 @@ class DatabaseService {
     const nowIso = new Date().toISOString();
     if (this.isMongoConnected && this.db) {
       const col = this.db.collection<WebsiteImageItem>('website_images');
-      const existing = await col.findOne({ id });
+      let existing: any = await col.findOne({ id });
+
+      // 1. If not found by string id, check if id is a valid Mongo ObjectId
+      if (!existing && ObjectId.isValid(id)) {
+        try {
+          existing = await col.findOne({ _id: new ObjectId(id) } as any);
+        } catch {}
+      }
+
+      // 2. If not found, check by usageId
+      if (!existing) {
+        existing = await col.findOne({ usageId: id });
+      }
+
+      // 3. If still not in MongoDB, resolve from initial seeds / file store and insert it!
+      if (!existing) {
+        const fallback = INITIAL_WEBSITE_IMAGES.find((img) => img.id === id || img.usageId === id) ||
+                         this.fileWebsiteImages.find((img) => img.id === id || img.usageId === id);
+        if (fallback) {
+          const itemToInsert: WebsiteImageItem = {
+            ...fallback,
+            createdAt: fallback.createdAt || nowIso,
+            updatedAt: nowIso,
+          };
+          try {
+            await col.insertOne(itemToInsert as any);
+            existing = itemToInsert;
+          } catch {
+            existing = await col.findOne({ id: fallback.id });
+          }
+        }
+      }
+
       if (!existing) return null;
+
+      const targetId = existing.id || id;
       const updated = { ...existing, ...updates, updatedAt: nowIso };
       const { _id, ...fieldsToSet } = updated as any;
-      await col.updateOne({ id }, { $set: fieldsToSet });
+
+      if (existing._id) {
+        await col.updateOne({ _id: existing._id }, { $set: fieldsToSet });
+      } else {
+        await col.updateOne({ id: targetId }, { $set: fieldsToSet }, { upsert: true });
+      }
 
       // sync file store
-      const idx = this.fileWebsiteImages.findIndex((img) => img.id === id);
+      const idx = this.fileWebsiteImages.findIndex((img) => img.id === targetId || img.id === id);
       if (idx !== -1) {
         this.fileWebsiteImages[idx] = updated;
-        this.saveWebsiteImagesToFile();
+      } else {
+        this.fileWebsiteImages.push(updated);
       }
+      this.saveWebsiteImagesToFile();
+
       return updated;
     } else {
-      const idx = this.fileWebsiteImages.findIndex((img) => img.id === id);
+      let idx = this.fileWebsiteImages.findIndex((img) => img.id === id || img.usageId === id);
+      if (idx === -1) {
+        const fallback = INITIAL_WEBSITE_IMAGES.find((img) => img.id === id || img.usageId === id);
+        if (fallback) {
+          this.fileWebsiteImages.push({ ...fallback });
+          idx = this.fileWebsiteImages.length - 1;
+        }
+      }
       if (idx === -1) return null;
       const updated = { ...this.fileWebsiteImages[idx], ...updates, updatedAt: nowIso };
       this.fileWebsiteImages[idx] = updated;
@@ -8142,6 +8507,684 @@ class DatabaseService {
     console.log('🔄 Performing Player CRM historical backfill check...');
     const report = await this.reconcileHistoricalData();
     return { syncedPlayersCount: report.totalSyncedPlayers };
+  }
+
+  // =========================================================================
+  // REGULAR CUSTOMERS / RECURRING BOOKINGS METHODS
+  // =========================================================================
+
+  async getRecurringSchedules(status?: RecurringScheduleStatus): Promise<any[]> {
+    let schedules: RecurringCustomerSchedule[] = [];
+    if (this.isMongoConnected && this.db) {
+      const query: any = {};
+      if (status) query.status = status;
+      schedules = await this.db
+        .collection<RecurringCustomerSchedule>('recurring_schedules')
+        .find(query)
+        .sort({ createdAt: -1 })
+        .toArray();
+    } else {
+      schedules = [...this.fileRecurringSchedules];
+      if (status) schedules = schedules.filter((s) => s.status === status);
+      schedules.sort((a, b) => (b.createdAt > a.createdAt ? 1 : -1));
+    }
+
+    const { dateStr: todayStr } = getNowInKolkata();
+
+    // Enrich with today's booking status, next scheduled booking, and attendance stats
+    const enriched = await Promise.all(
+      schedules.map(async (schedule) => {
+        let bookings: Booking[] = [];
+        if (this.isMongoConnected && this.db) {
+          bookings = await this.db
+            .collection<Booking>('bookings')
+            .find({ recurringScheduleId: schedule.id })
+            .sort({ date: 1, startTime: 1 })
+            .toArray();
+        } else {
+          bookings = this.fileBookings
+            .filter((b) => b.recurringScheduleId === schedule.id)
+            .sort((a, b) => (a.date > b.date ? 1 : a.date < b.date ? -1 : a.startTime > b.startTime ? 1 : -1));
+        }
+
+        const todayBooking = bookings.find((b) => b.date === todayStr && b.status !== 'cancelled') ||
+                             bookings.find((b) => b.date === todayStr) || null;
+
+        const nextBooking = bookings.find(
+          (b) => b.date >= todayStr && b.status === 'confirmed'
+        ) || null;
+
+        const totalOccurrences = bookings.length;
+        const arrivedCount = bookings.filter((b) => b.attendanceStatus === 'arrived').length;
+        const skippedCount = bookings.filter((b) => b.attendanceStatus === 'not_coming' || b.attendanceStatus === 'skipped').length;
+        const attendanceRate = totalOccurrences > 0 ? Math.round((arrivedCount / totalOccurrences) * 100) : 0;
+
+        return {
+          ...schedule,
+          todayBooking,
+          nextBooking,
+          attendanceStats: {
+            total: totalOccurrences,
+            arrived: arrivedCount,
+            skipped: skippedCount,
+            rate: attendanceRate,
+          },
+        };
+      })
+    );
+
+    return enriched;
+  }
+
+  async getRecurringScheduleById(id: string): Promise<RecurringCustomerSchedule | null> {
+    if (this.isMongoConnected && this.db) {
+      return await this.db.collection<RecurringCustomerSchedule>('recurring_schedules').findOne({ id });
+    }
+    return this.fileRecurringSchedules.find((s) => s.id === id) || null;
+  }
+
+  async getRecurringScheduleLinkedBookings(scheduleId: string): Promise<Booking[]> {
+    if (this.isMongoConnected && this.db) {
+      return await this.db
+        .collection<Booking>('bookings')
+        .find({ recurringScheduleId: scheduleId })
+        .sort({ date: -1, startTime: 1 })
+        .toArray();
+    }
+    return this.fileBookings
+      .filter((b) => b.recurringScheduleId === scheduleId)
+      .sort((a, b) => (b.date > a.date ? 1 : -1));
+  }
+
+  async createRecurringSchedule(
+    data: Omit<RecurringCustomerSchedule, 'id' | 'createdAt' | 'updatedAt'>
+  ): Promise<RecurringCustomerSchedule> {
+    const nowIso = new Date().toISOString();
+    const id = `REC-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).substr(2, 4).toUpperCase()}`;
+
+    // Resolve resourceName if not provided
+    let resourceName = data.resourceName;
+    if (!resourceName) {
+      const res = await this.getResourceById(data.resourceId);
+      resourceName = res ? res.name : data.resourceId;
+    }
+
+    const newSchedule: RecurringCustomerSchedule = {
+      ...data,
+      id,
+      resourceName,
+      status: data.status || 'active',
+      occurrenceActions: [],
+      history: [
+        {
+          timestamp: nowIso,
+          action: 'SCHEDULE_CREATED',
+          details: `Recurring schedule created for ${data.customerName} on ${resourceName} (${data.startTime}–${data.endTime})`,
+        },
+      ],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    if (this.isMongoConnected && this.db) {
+      await this.db.collection<RecurringCustomerSchedule>('recurring_schedules').insertOne(newSchedule);
+    }
+
+    this.fileRecurringSchedules.unshift(newSchedule);
+    this.saveRecurringSchedulesToFile();
+
+    // Immediately generate upcoming bookings for this schedule
+    try {
+      await this.generateRecurringBookingsForSchedule(newSchedule, 14);
+    } catch (err) {
+      console.error('Error generating initial bookings for new recurring schedule:', err);
+    }
+
+    return newSchedule;
+  }
+
+  async updateRecurringSchedule(
+    id: string,
+    updates: Partial<RecurringCustomerSchedule>,
+    applyToFutureBookings = true
+  ): Promise<RecurringCustomerSchedule | null> {
+    const nowIso = new Date().toISOString();
+    const current = await this.getRecurringScheduleById(id);
+    if (!current) return null;
+
+    let resourceName = updates.resourceName || current.resourceName;
+    if (updates.resourceId && updates.resourceId !== current.resourceId) {
+      const res = await this.getResourceById(updates.resourceId);
+      if (res) resourceName = res.name;
+    }
+
+    const historyEntry = {
+      timestamp: nowIso,
+      action: 'SCHEDULE_UPDATED',
+      details: `Schedule updated: ${Object.keys(updates).join(', ')}`,
+    };
+
+    const updatedSchedule: RecurringCustomerSchedule = {
+      ...current,
+      ...updates,
+      resourceName,
+      updatedAt: nowIso,
+      history: [...(current.history || []), historyEntry],
+    };
+
+    const { _id, ...fieldsToSet } = updatedSchedule as any;
+
+    if (this.isMongoConnected && this.db) {
+      await this.db
+        .collection<RecurringCustomerSchedule>('recurring_schedules')
+        .updateOne({ id }, { $set: fieldsToSet });
+    }
+
+    const idx = this.fileRecurringSchedules.findIndex((s) => s.id === id);
+    if (idx !== -1) {
+      this.fileRecurringSchedules[idx] = updatedSchedule;
+      this.saveRecurringSchedulesToFile();
+    }
+
+    // Apply changes to future bookings if timing, resource, or pricing changed
+    if (applyToFutureBookings && (updates.startTime || updates.endTime || updates.resourceId || updates.agreedPrice !== undefined)) {
+      const { dateStr: todayStr } = getNowInKolkata();
+      let futureBookings: Booking[] = [];
+      if (this.isMongoConnected && this.db) {
+        futureBookings = await this.db
+          .collection<Booking>('bookings')
+          .find({
+            recurringScheduleId: id,
+            date: { $gte: todayStr },
+            status: 'confirmed',
+            attendanceStatus: 'scheduled',
+          })
+          .toArray();
+      } else {
+        futureBookings = this.fileBookings.filter(
+          (b) =>
+            b.recurringScheduleId === id &&
+            b.date >= todayStr &&
+            b.status === 'confirmed' &&
+            b.attendanceStatus === 'scheduled'
+        );
+      }
+
+      for (const b of futureBookings) {
+        const newStartTime = updates.startTime || b.startTime;
+        const newEndTime = updates.endTime || b.endTime;
+        const newResourceId = updates.resourceId || b.resourceId;
+        const newResourceName = resourceName;
+        const newDuration = updates.durationMinutes || timeToMinutes(newEndTime) - timeToMinutes(newStartTime);
+        const newTotalAmount = updates.agreedPrice !== undefined ? updates.agreedPrice : b.totalAmount;
+
+        // Check conflict before updating
+        const conflict = await this.checkConflict(newResourceId, b.date, newStartTime, newEndTime, b.id);
+        if (!conflict.hasConflict) {
+          const bookingUpdates: Partial<Booking> = {
+            startTime: newStartTime,
+            endTime: newEndTime,
+            resourceId: newResourceId,
+            resourceName: newResourceName,
+            durationMinutes: newDuration,
+            totalAmount: newTotalAmount,
+            updatedAt: nowIso,
+          };
+          if (this.isMongoConnected && this.db) {
+            await this.db.collection<Booking>('bookings').updateOne({ id: b.id }, { $set: bookingUpdates });
+          }
+          const fIdx = this.fileBookings.findIndex((item) => item.id === b.id);
+          if (fIdx !== -1) {
+            this.fileBookings[fIdx] = { ...this.fileBookings[fIdx], ...bookingUpdates };
+          }
+        }
+      }
+      this.saveBookingsToFile();
+    }
+
+    // Re-run generation to fill any new future days
+    try {
+      await this.generateRecurringBookingsForSchedule(updatedSchedule, 14);
+    } catch (err) {
+      console.error('Error regenerating bookings after schedule update:', err);
+    }
+
+    return updatedSchedule;
+  }
+
+  async setRecurringScheduleStatus(
+    id: string,
+    status: RecurringScheduleStatus
+  ): Promise<RecurringCustomerSchedule | null> {
+    const nowIso = new Date().toISOString();
+    const current = await this.getRecurringScheduleById(id);
+    if (!current) return null;
+
+    const { dateStr: todayStr } = getNowInKolkata();
+
+    const historyEntry = {
+      timestamp: nowIso,
+      action: status === 'paused' ? 'SCHEDULE_PAUSED' : status === 'active' ? 'SCHEDULE_RESUMED' : 'SCHEDULE_ENDED',
+      details: `Status set to ${status} by admin`,
+    };
+
+    const updatedSchedule: RecurringCustomerSchedule = {
+      ...current,
+      status,
+      updatedAt: nowIso,
+      history: [...(current.history || []), historyEntry],
+    };
+
+    const { _id, ...fieldsToSet } = updatedSchedule as any;
+
+    if (this.isMongoConnected && this.db) {
+      await this.db
+        .collection<RecurringCustomerSchedule>('recurring_schedules')
+        .updateOne({ id }, { $set: fieldsToSet });
+    }
+
+    const idx = this.fileRecurringSchedules.findIndex((s) => s.id === id);
+    if (idx !== -1) {
+      this.fileRecurringSchedules[idx] = updatedSchedule;
+      this.saveRecurringSchedulesToFile();
+    }
+
+    // If paused or ended, release all uncompleted FUTURE confirmed bookings
+    if (status === 'paused' || status === 'ended') {
+      if (this.isMongoConnected && this.db) {
+        await this.db.collection<Booking>('bookings').deleteMany({
+          recurringScheduleId: id,
+          date: { $gt: todayStr },
+          status: 'confirmed',
+          attendanceStatus: 'scheduled',
+        });
+      }
+      this.fileBookings = this.fileBookings.filter(
+        (b) =>
+          !(
+            b.recurringScheduleId === id &&
+            b.date > todayStr &&
+            b.status === 'confirmed' &&
+            b.attendanceStatus === 'scheduled'
+          )
+      );
+      this.saveBookingsToFile();
+    } else if (status === 'active') {
+      // Regenerate bookings for resumed schedule
+      try {
+        await this.generateRecurringBookingsForSchedule(updatedSchedule, 14);
+      } catch (err) {
+        console.error('Error generating bookings on schedule resume:', err);
+      }
+    }
+
+    return updatedSchedule;
+  }
+
+  async deleteRecurringSchedule(id: string): Promise<boolean> {
+    const nowIso = new Date().toISOString();
+    const { dateStr: todayStr } = getNowInKolkata();
+
+    let deleted = false;
+    if (this.isMongoConnected && this.db) {
+      const res = await this.db.collection<RecurringCustomerSchedule>('recurring_schedules').deleteOne({ id });
+      deleted = (res.deletedCount || 0) > 0;
+
+      // Cancel future confirmed bookings
+      await this.db.collection<Booking>('bookings').updateMany(
+        {
+          recurringScheduleId: id,
+          date: { $gte: todayStr },
+          status: 'confirmed',
+          attendanceStatus: 'scheduled',
+        },
+        {
+          $set: {
+            status: 'cancelled',
+            cancellationReason: 'Recurring schedule deleted by admin',
+            updatedAt: nowIso,
+          },
+        }
+      );
+    }
+
+    const prevLen = this.fileRecurringSchedules.length;
+    this.fileRecurringSchedules = this.fileRecurringSchedules.filter((s) => s.id !== id);
+    if (this.fileRecurringSchedules.length !== prevLen) {
+      deleted = true;
+      this.saveRecurringSchedulesToFile();
+    }
+
+    // Cancel in file store as well
+    this.fileBookings.forEach((b) => {
+      if (
+        b.recurringScheduleId === id &&
+        b.date >= todayStr &&
+        b.status === 'confirmed' &&
+        b.attendanceStatus === 'scheduled'
+      ) {
+        b.status = 'cancelled';
+        b.cancellationReason = 'Recurring schedule deleted by admin';
+        b.updatedAt = nowIso;
+      }
+    });
+    this.saveBookingsToFile();
+
+    return deleted;
+  }
+
+  async recordRecurringOccurrenceAction(
+    scheduleId: string,
+    date: string,
+    action: 'arrived' | 'not_coming' | 'skipped' | 'cancelled' | 'released',
+    notes?: string
+  ): Promise<{ success: boolean; message: string; booking?: Booking }> {
+    const nowIso = new Date().toISOString();
+    const schedule = await this.getRecurringScheduleById(scheduleId);
+    if (!schedule) {
+      return { success: false, message: 'Recurring schedule not found.' };
+    }
+
+    // Find linked booking for this date
+    let targetBooking: Booking | null = null;
+    if (this.isMongoConnected && this.db) {
+      targetBooking = await this.db.collection<Booking>('bookings').findOne({
+        recurringScheduleId: scheduleId,
+        date,
+      });
+    } else {
+      targetBooking = this.fileBookings.find((b) => b.recurringScheduleId === scheduleId && b.date === date) || null;
+    }
+
+    const actionRecord: RecurringScheduleOccurrenceAction = {
+      date,
+      action,
+      actionAt: nowIso,
+      bookingId: targetBooking?.id,
+      adminNotes: notes,
+    };
+
+    // 1. If action is arrived: mark attendance
+    if (action === 'arrived') {
+      if (targetBooking) {
+        const bookingUpdates: Partial<Booking> = {
+          attendanceStatus: 'arrived',
+          checkInStatus: 'checked_in',
+          checkedInAt: nowIso,
+          checkedInBy: 'Admin Staff',
+          updatedAt: nowIso,
+        };
+        if (this.isMongoConnected && this.db) {
+          await this.db.collection<Booking>('bookings').updateOne({ id: targetBooking.id }, { $set: bookingUpdates });
+        }
+        const bIdx = this.fileBookings.findIndex((b) => b.id === targetBooking!.id);
+        if (bIdx !== -1) {
+          this.fileBookings[bIdx] = { ...this.fileBookings[bIdx], ...bookingUpdates };
+          this.saveBookingsToFile();
+        }
+        targetBooking = { ...targetBooking, ...bookingUpdates };
+      }
+    } else {
+      // 2. If action is not_coming, skipped, cancelled, or released:
+      // Cancel the occurrence and IMMEDIATELY release the slot!
+      if (targetBooking && targetBooking.status === 'confirmed') {
+        const cancelReason = notes || `Regular customer ${action === 'not_coming' ? 'not coming' : action} on ${date}. Slot released.`;
+        const bookingUpdates: Partial<Booking> = {
+          status: 'cancelled',
+          attendanceStatus: 'not_coming',
+          cancellationReason: cancelReason,
+          updatedAt: nowIso,
+        };
+        if (this.isMongoConnected && this.db) {
+          await this.db.collection<Booking>('bookings').updateOne({ id: targetBooking.id }, { $set: bookingUpdates });
+        }
+        const bIdx = this.fileBookings.findIndex((b) => b.id === targetBooking!.id);
+        if (bIdx !== -1) {
+          this.fileBookings[bIdx] = { ...this.fileBookings[bIdx], ...bookingUpdates };
+          this.saveBookingsToFile();
+        }
+        targetBooking = { ...targetBooking, ...bookingUpdates };
+
+        // Dispatch admin in-app notification
+        await this.createAdminNotification({
+          type: 'booking',
+          referenceId: targetBooking.id,
+          title: 'Regular Customer Slot Released',
+          customerName: schedule.customerName,
+          details: `${schedule.resourceName} on ${date} (${schedule.startTime}–${schedule.endTime}) released.`,
+          date,
+          time: `${schedule.startTime} – ${schedule.endTime}`,
+          duration: `${schedule.durationMinutes}m`,
+          amount: schedule.agreedPrice,
+          status: 'Slot Released',
+        });
+      }
+    }
+
+    // Update schedule's occurrenceActions & history
+    const occurrenceActions = [
+      ...(schedule.occurrenceActions || []).filter((oa) => oa.date !== date),
+      actionRecord,
+    ];
+
+    const historyEntry = {
+      timestamp: nowIso,
+      action: `OCCURRENCE_${action.toUpperCase()}`,
+      details: `Occurrence on ${date}: ${action}${notes ? ` (${notes})` : ''}`,
+    };
+
+    const scheduleUpdates = {
+      occurrenceActions,
+      history: [...(schedule.history || []), historyEntry],
+      updatedAt: nowIso,
+    };
+
+    if (this.isMongoConnected && this.db) {
+      await this.db
+        .collection<RecurringCustomerSchedule>('recurring_schedules')
+        .updateOne({ id: scheduleId }, { $set: scheduleUpdates });
+    }
+
+    const sIdx = this.fileRecurringSchedules.findIndex((s) => s.id === scheduleId);
+    if (sIdx !== -1) {
+      this.fileRecurringSchedules[sIdx] = { ...this.fileRecurringSchedules[sIdx], ...scheduleUpdates };
+      this.saveRecurringSchedulesToFile();
+    }
+
+    return {
+      success: true,
+      message: action === 'arrived'
+        ? 'Customer attendance marked as arrived.'
+        : `Slot for ${date} successfully released for other customers. Recurring schedule preserved.`,
+      booking: targetBooking || undefined,
+    };
+  }
+
+  async generateRecurringBookingsForSchedule(
+    schedule: RecurringCustomerSchedule,
+    daysAhead = 14
+  ): Promise<{ generated: Booking[]; conflicts: any[] }> {
+    if (schedule.status !== 'active') {
+      return { generated: [], conflicts: [] };
+    }
+
+    const { dateStr: todayStr } = getNowInKolkata();
+    const generated: Booking[] = [];
+    const conflicts: any[] = [];
+    const nowIso = new Date().toISOString();
+
+    const resource = await this.getResourceById(schedule.resourceId);
+    const resourceName = resource ? resource.name : schedule.resourceName;
+    const category = resource ? resource.category : 'ps5';
+
+    for (let offset = 0; offset <= daysAhead; offset++) {
+      const targetDate = addDaysToDate(todayStr, offset);
+
+      // 1. Check if date is in schedule range
+      if (!isDateInRange(targetDate, schedule.startDate, schedule.endDate)) {
+        continue;
+      }
+
+      // 2. Check frequency
+      if (schedule.frequency === 'selected_days' || schedule.frequency === 'custom_weekly') {
+        const dayOfWeek = getDayOfWeekFromDate(targetDate) as DayOfWeek;
+        if (!schedule.selectedDays || !schedule.selectedDays.includes(dayOfWeek)) {
+          continue;
+        }
+      }
+
+      // 3. Check if this date was marked as not_coming / skipped / cancelled in occurrenceActions
+      const actionOnDate = schedule.occurrenceActions?.find((oa) => oa.date === targetDate);
+      if (
+        actionOnDate &&
+        ['not_coming', 'skipped', 'cancelled', 'released'].includes(actionOnDate.action)
+      ) {
+        continue;
+      }
+
+      // 4. Check if an active/confirmed booking already exists for this schedule on this date
+      let existingBookingOnDate: Booking | null = null;
+      if (this.isMongoConnected && this.db) {
+        existingBookingOnDate = await this.db.collection<Booking>('bookings').findOne({
+          recurringScheduleId: schedule.id,
+          date: targetDate,
+          status: { $in: ['confirmed', 'active', 'pending'] },
+        });
+      } else {
+        existingBookingOnDate =
+          this.fileBookings.find(
+            (b) =>
+              b.recurringScheduleId === schedule.id &&
+              b.date === targetDate &&
+              ['confirmed', 'active', 'pending'].includes(b.status)
+          ) || null;
+      }
+
+      if (existingBookingOnDate) {
+        // Already generated for this date
+        continue;
+      }
+
+      // 5. Check slot conflict with other existing bookings on this resource
+      const lockKey = `${schedule.resourceId}-${targetDate}`;
+      await this.acquireLock(lockKey, async () => {
+        const conflictCheck = await this.checkConflict(
+          schedule.resourceId,
+          targetDate,
+          schedule.startTime,
+          schedule.endTime
+        );
+
+        if (conflictCheck.hasConflict) {
+          conflicts.push({
+            scheduleId: schedule.id,
+            customerName: schedule.customerName,
+            resourceId: schedule.resourceId,
+            resourceName,
+            date: targetDate,
+            startTime: schedule.startTime,
+            endTime: schedule.endTime,
+            conflictingBookingId: conflictCheck.conflictingBooking?.id,
+          });
+
+          // Create notification of conflict
+          await this.createAdminNotification({
+            type: 'booking',
+            referenceId: `conflict-${schedule.id}-${targetDate}`,
+            title: 'Recurring Booking Conflict Detected',
+            customerName: schedule.customerName,
+            details: `Conflict with #${conflictCheck.conflictingBooking?.id} on ${resourceName} for ${targetDate} (${schedule.startTime}–${schedule.endTime}). Slot was not overwritten.`,
+            date: targetDate,
+            time: `${schedule.startTime} – ${schedule.endTime}`,
+            status: 'Conflict',
+          });
+          return;
+        }
+
+        // 6. Generate the Booking
+        const bookingId = generateBookingId();
+        const durationMinutes = schedule.durationMinutes || (timeToMinutes(schedule.endTime) - timeToMinutes(schedule.startTime));
+        const originalPrice = schedule.agreedPrice + (schedule.discountAmount || 0);
+
+        const newBooking: Booking = {
+          id: bookingId,
+          customerName: schedule.customerName,
+          phone: schedule.phone,
+          resourceId: schedule.resourceId,
+          resourceName,
+          category,
+          date: targetDate,
+          startTime: schedule.startTime,
+          endTime: schedule.endTime,
+          durationMinutes,
+          numberOfPeople: 1,
+          totalAmount: schedule.agreedPrice,
+          originalPrice,
+          discountAmount: schedule.discountAmount || 0,
+          discountType: schedule.discountType || 'none',
+          discountValue: schedule.discountValue || 0,
+          discountReason: 'Regular customer agreed recurring rate',
+          status: 'confirmed',
+          paymentStatus: 'unpaid', // Never mark recurring booking as paid automatically!
+          guestCode: await this.generateUniqueGuestCode(),
+          checkInStatus: 'pending',
+          recurringScheduleId: schedule.id,
+          isRecurring: true,
+          attendanceStatus: 'scheduled',
+          occurrenceDate: targetDate,
+          notes: schedule.notes ? `[Regular Customer] ${schedule.notes}` : '[Regular Customer Recurring Booking]',
+          source: 'admin',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+
+        if (this.isMongoConnected && this.db) {
+          await this.db.collection<Booking>('bookings').insertOne(newBooking);
+        }
+        this.fileBookings.unshift(newBooking);
+        this.saveBookingsToFile();
+
+        generated.push(newBooking);
+
+        // Create admin notification for new recurring occurrence
+        await this.createAdminNotification({
+          type: 'booking',
+          referenceId: bookingId,
+          title: 'GioCasa — New Regular Customer Booking',
+          customerName: schedule.customerName,
+          details: `${resourceName} (${schedule.startTime}–${schedule.endTime})`,
+          date: targetDate,
+          time: `${schedule.startTime} – ${schedule.endTime}`,
+          duration: `${durationMinutes}m`,
+          amount: schedule.agreedPrice,
+          status: 'Confirmed',
+        });
+      });
+    }
+
+    return { generated, conflicts };
+  }
+
+  async generateRecurringBookings(daysAhead = 14): Promise<{ generatedCount: number; conflictsCount: number; conflicts: any[] }> {
+    const schedules = await this.getRecurringSchedules('active');
+    let totalGenerated = 0;
+    const allConflicts: any[] = [];
+
+    for (const schedule of schedules) {
+      try {
+        const { generated, conflicts } = await this.generateRecurringBookingsForSchedule(schedule, daysAhead);
+        totalGenerated += generated.length;
+        allConflicts.push(...conflicts);
+      } catch (err) {
+        console.error(`Error generating recurring bookings for schedule ${schedule.id}:`, err);
+      }
+    }
+
+    return {
+      generatedCount: totalGenerated,
+      conflictsCount: allConflicts.length,
+      conflicts: allConflicts,
+    };
   }
 }
 

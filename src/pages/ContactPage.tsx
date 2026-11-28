@@ -85,7 +85,7 @@ Please get back to me! Thank you.`;
         {/* Page Header */}
         <div className="text-center max-w-3xl mx-auto space-y-4">
           <span className="text-xs uppercase tracking-[0.25em] text-brand-gold font-semibold block">
-            Ayodhya, India
+            {settings.city || 'Ayodhya'}, {settings.country || 'India'}
           </span>
           <h1 className="font-serif text-4xl sm:text-6xl md:text-7xl font-bold tracking-tight text-brand-cream">
             Find & Contact Us
@@ -118,6 +118,38 @@ Please get back to me! Thank you.`;
             </div>
 
             <div className="space-y-4 text-xs">
+              {/* Venue & Directions */}
+              <a
+                href={settings.googleMapsUrl || businessConfig.location.googleMapsUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="p-5 rounded-2xl bg-brand-surface border border-brand-border hover:border-brand-orange/50 flex items-center justify-between transition-all group shadow-md"
+              >
+                <div className="flex items-center gap-4">
+                  <div className="w-10 h-10 rounded-xl bg-brand-orange/15 border border-brand-orange/30 text-brand-orange flex items-center justify-center shrink-0">
+                    <MapPin className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <div className="text-brand-cream font-bold text-sm">Venue & Navigation</div>
+                    <div className="text-brand-subtle">
+                      {settings.addressLine1 || businessConfig.location.addressLine1}
+                      {(settings.addressLine2 || businessConfig.location.addressLine2) && (settings.addressLine2 !== settings.addressLine1)
+                        ? `, ${settings.addressLine2 || businessConfig.location.addressLine2}`
+                        : ''}
+                    </div>
+                    <div className="text-brand-gold font-mono text-[11px] pt-0.5">
+                      {[
+                        settings.city || businessConfig.location.city,
+                        settings.state || businessConfig.location.state,
+                        settings.pincode
+                      ].filter(Boolean).join(', ')}
+                      {(settings.landmark || businessConfig.location.landmark) ? ` • Near ${settings.landmark || businessConfig.location.landmark}` : ''}
+                    </div>
+                  </div>
+                </div>
+                <Navigation className="w-4 h-4 text-brand-muted group-hover:text-brand-cream transition-colors shrink-0" />
+              </a>
+
               {/* WhatsApp */}
               <a
                 href={`https://wa.me/${whatsappNumber}`}

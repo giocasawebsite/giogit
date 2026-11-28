@@ -1,9 +1,13 @@
 import React from 'react';
 import { businessConfig } from '../../data/businessConfig';
+import { useContactSettings } from '../../context/ContactSettingsContext';
 import { ArrowUpRight } from 'lucide-react';
 import { InstagramIcon } from '../ui/InstagramIcon';
 
 export const InstagramGrid: React.FC = () => {
+  const { settings } = useContactSettings();
+  const instagramUrl = settings.instagramUrl || businessConfig.contact.instagramUrl;
+  const instagramHandle = settings.instagramHandle || businessConfig.contact.instagramHandle;
   const posts = [
     {
       id: 1,
@@ -55,7 +59,7 @@ export const InstagramGrid: React.FC = () => {
         {posts.map(post => (
           <a
             key={post.id}
-            href={post.url || businessConfig.contact.instagramUrl}
+            href={post.url || instagramUrl}
             target="_blank"
             rel="noopener noreferrer"
             className="group relative aspect-square rounded-2xl overflow-hidden bg-brand-surface border border-brand-border block"
@@ -88,13 +92,13 @@ export const InstagramGrid: React.FC = () => {
 
       <div className="text-center pt-2">
         <a
-          href={businessConfig.contact.instagramUrl}
+          href={instagramUrl}
           target="_blank"
           rel="noopener noreferrer"
           className="inline-flex items-center gap-2 px-6 py-2.5 rounded-full bg-brand-surface border border-brand-border hover:border-brand-terracotta text-brand-cream hover:text-brand-terracotta text-xs font-semibold uppercase tracking-widest transition-colors"
         >
           <InstagramIcon className="w-4 h-4 text-brand-terracotta" />
-          <span>Follow {businessConfig.contact.instagramHandle}</span>
+          <span>Follow {instagramHandle}</span>
         </a>
       </div>
     </div>

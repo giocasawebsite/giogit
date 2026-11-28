@@ -1,4 +1,5 @@
 import { GamingResource, SlotStatus, TimeSlot, Booking } from '../types';
+import { adminAuthService } from './adminAuthService';
 export type { GamingResource, SlotStatus, TimeSlot, Booking };
 
 export interface AvailabilityData {
@@ -132,143 +133,55 @@ export const bookingApi = {
 
   // Admin Authentication & Session APIs
   async adminLogin(passcode: string): Promise<{ token: string; refreshToken?: string; expiresAt: string }> {
-    const res = await fetch(`${API_BASE}/admin/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ passcode }),
-    });
-    const json = await res.json();
-    if (!json.success) throw new Error(json.error || 'Authentication failed');
-    if (json.data?.token && typeof sessionStorage !== 'undefined') {
-      sessionStorage.setItem('giocasa_admin_token', json.data.token);
-      if (json.data.refreshToken) {
-        sessionStorage.setItem('giocasa_admin_refresh_token', json.data.refreshToken);
-      }
-    }
-    return json.data;
+    const session = await adminAuthService.login(passcode);
+    return session;
   },
 
   async adminRefresh(providedRefreshToken?: string): Promise<{ token: string; refreshToken: string; expiresAt: string }> {
-    const refreshToken = providedRefreshToken || (
-      typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('giocasa_admin_refresh_token') : null
-    );
-    if (!refreshToken) {
-      const err: any = new Error('No refresh token available');
-      err.isAuthError = true;
-      err.status = 401;
-      throw err;
+    if (providedRefreshToken) {
+      localStorage.setItem('giocasa_admin_refresh_token', providedRefreshToken);
     }
-
-    const res = await fetch(`${API_BASE}/admin/refresh`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refreshToken }),
-    });
-    const json = await res.json();
-    if (!json.success || !json.data?.token) {
-      if (typeof sessionStorage !== 'undefined') {
-        sessionStorage.removeItem('giocasa_admin_token');
-        sessionStorage.removeItem('giocasa_admin_refresh_token');
-      }
-      const err: any = new Error(json.error || 'Failed to refresh session');
-      err.isAuthError = true;
-      err.status = 401;
-      throw err;
-    }
-
-    if (typeof sessionStorage !== 'undefined') {
-      sessionStorage.setItem('giocasa_admin_token', json.data.token);
-      if (json.data.refreshToken) {
-        sessionStorage.setItem('giocasa_admin_refresh_token', json.data.refreshToken);
-      }
-    }
-    return json.data;
+    const session = await adminAuthService.refreshSession();
+    return session as { token: string; refreshToken: string; expiresAt: string };
   },
 
-  async adminLogout(token: string): Promise<void> {
-    try {
-      const refreshToken = typeof sessionStorage !== 'undefined'
-        ? sessionStorage.getItem('giocasa_admin_refresh_token')
-        : null;
-
-      await fetch(`${API_BASE}/admin/logout`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-admin-passcode': token,
-          Authorization: `Bearer ${token}`,
-          ...(refreshToken ? { 'x-admin-refresh-token': refreshToken } : {}),
-        },
-        body: JSON.stringify({ token, refreshToken }),
-      });
-    } catch {
-      // Ignore network errors on logout
-    } finally {
-      if (typeof sessionStorage !== 'undefined') {
-        sessionStorage.removeItem('giocasa_admin_token');
-        sessionStorage.removeItem('giocasa_admin_refresh_token');
-      }
-    }
+  async adminLogout(_token?: string): Promise<void> {
+    await adminAuthService.logout();
   },
 
   // Centralized authenticated fetch helper with auto token refresh
   async _authFetch(url: string, passcode: string, options: RequestInit = {}): Promise<Response> {
+    const activePasscode = passcode || adminAuthService.getToken();
     const headers = new Headers(options.headers || {});
-    headers.set('x-admin-passcode', passcode);
-    headers.set('Authorization', `Bearer ${passcode}`);
+    if (activePasscode) {
+      headers.set('x-admin-passcode', activePasscode);
+      headers.set('Authorization', `Bearer ${activePasscode}`);
+    }
 
-    let res = await fetch(url, { ...options, headers });
+    let res = await fetch(url, { ...options, headers, credentials: 'include' });
 
     // If 401 Unauthorized, attempt to refresh session token before failing
     if (res.status === 401) {
-      const refreshToken = typeof sessionStorage !== 'undefined'
-        ? sessionStorage.getItem('giocasa_admin_refresh_token')
-        : null;
+      try {
+        const refreshed = await adminAuthService.refreshSession();
+        const newToken = refreshed.token;
 
-      if (refreshToken) {
-        try {
-          const refreshRes = await fetch(`${API_BASE}/admin/refresh`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ refreshToken }),
-          });
-          const refreshJson = await refreshRes.json();
-
-          if (refreshJson.success && refreshJson.data?.token) {
-            const newToken = refreshJson.data.token;
-            const newRefresh = refreshJson.data.refreshToken;
-            if (typeof sessionStorage !== 'undefined') {
-              sessionStorage.setItem('giocasa_admin_token', newToken);
-              if (newRefresh) {
-                sessionStorage.setItem('giocasa_admin_refresh_token', newRefresh);
-              }
-            }
-
-            // Notify React components of updated session token
-            if (typeof window !== 'undefined') {
-              window.dispatchEvent(new CustomEvent('giocasa_admin_token_refreshed', { detail: { token: newToken } }));
-            }
-
-            // Retry original request with the fresh token
-            headers.set('x-admin-passcode', newToken);
-            headers.set('Authorization', `Bearer ${newToken}`);
-            res = await fetch(url, { ...options, headers });
-            return res;
-          }
-        } catch {
-          // Fall through to 401 handling
+        // Retry original request with the fresh token
+        headers.set('x-admin-passcode', newToken);
+        headers.set('Authorization', `Bearer ${newToken}`);
+        res = await fetch(url, { ...options, headers, credentials: 'include' });
+        return res;
+      } catch (refreshErr: any) {
+        // If refresh failed due to token revocation/expiry, throw auth error
+        if (refreshErr?.status === 401 || refreshErr?.code === 'SESSION_REVOKED') {
+          const err: any = new Error('Unauthorized: Session expired. Please log in again.');
+          err.isAuthError = true;
+          err.status = 401;
+          throw err;
         }
+        // If it was a network error during refresh, throw original or network error
+        throw refreshErr;
       }
-
-      // If refresh failed or was not possible, clear credentials & throw auth error
-      if (typeof sessionStorage !== 'undefined') {
-        sessionStorage.removeItem('giocasa_admin_token');
-        sessionStorage.removeItem('giocasa_admin_refresh_token');
-      }
-      const err: any = new Error('Unauthorized: Session expired. Please log in again.');
-      err.isAuthError = true;
-      err.status = 401;
-      throw err;
     }
 
     return res;
@@ -284,10 +197,12 @@ export const bookingApi = {
 
   async getAdminBookings(
     passcode: string,
-    filters?: { date?: string; resourceId?: string; status?: string; search?: string }
+    filters?: { date?: string; startDate?: string; endDate?: string; resourceId?: string; status?: string; search?: string }
   ): Promise<Booking[]> {
     const params = new URLSearchParams();
     if (filters?.date) params.set('date', filters.date);
+    if (filters?.startDate) params.set('startDate', filters.startDate);
+    if (filters?.endDate) params.set('endDate', filters.endDate);
     if (filters?.resourceId) params.set('resourceId', filters.resourceId);
     if (filters?.status) params.set('status', filters.status);
     if (filters?.search) params.set('search', filters.search);
@@ -394,11 +309,12 @@ export const bookingApi = {
     });
     const json = await res.json();
     if (!json.success) throw new Error(json.error || 'Failed to update passcode');
-    if (json.data?.token && typeof sessionStorage !== 'undefined') {
-      sessionStorage.setItem('giocasa_admin_token', json.data.token);
-      if (json.data.refreshToken) {
-        sessionStorage.setItem('giocasa_admin_refresh_token', json.data.refreshToken);
-      }
+    if (json.data?.token) {
+      adminAuthService.setSession({
+        token: json.data.token,
+        refreshToken: json.data.refreshToken,
+        expiresAt: json.data.expiresAt,
+      });
     }
     return json;
   },
@@ -448,5 +364,40 @@ export const bookingApi = {
     const json = await res.json();
     if (!json.success) throw new Error(json.error || 'Failed to clear booking history');
     return json;
+  },
+
+  // Fetch latest persistent admin notifications
+  async getAdminNotifications(
+    passcode: string,
+    limit: number = 50
+  ): Promise<{ notifications: any[]; unreadCount: number }> {
+    const res = await this._authFetch(`${API_BASE}/admin/notifications?limit=${limit}`, passcode);
+    const json = await res.json();
+    if (!json.success) throw new Error(json.error || 'Failed to load notifications');
+    return json.data;
+  },
+
+  async markAdminNotificationRead(passcode: string, id: string): Promise<void> {
+    const res = await this._authFetch(`${API_BASE}/admin/notifications/${encodeURIComponent(id)}/read`, passcode, {
+      method: 'PATCH',
+    });
+    const json = await res.json();
+    if (!json.success) throw new Error(json.error || 'Failed to mark notification read');
+  },
+
+  async markAllAdminNotificationsRead(passcode: string): Promise<void> {
+    const res = await this._authFetch(`${API_BASE}/admin/notifications/mark-all-read`, passcode, {
+      method: 'POST',
+    });
+    const json = await res.json();
+    if (!json.success) throw new Error(json.error || 'Failed to mark all notifications read');
+  },
+
+  async clearAdminNotifications(passcode: string): Promise<void> {
+    const res = await this._authFetch(`${API_BASE}/admin/notifications/clear`, passcode, {
+      method: 'POST',
+    });
+    const json = await res.json();
+    if (!json.success) throw new Error(json.error || 'Failed to clear notifications');
   },
 };

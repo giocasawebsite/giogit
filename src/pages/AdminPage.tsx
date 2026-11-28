@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { PageRoute, RouteParams } from '../types';
 import { bookingApi, AdminOverviewData, Booking, GamingResource, TimeSlot } from '../services/bookingApi';
+import { adminAuthService } from '../services/adminAuthService';
 import { AdminTournamentsManager } from '../components/admin/AdminTournamentsManager';
 import { AdminHallOfFameManager } from '../components/admin/AdminHallOfFameManager';
 import { AdminPlayerCRM } from '../components/admin/AdminPlayerCRM';
@@ -11,7 +12,13 @@ import { AdminGuestVerification } from '../components/admin/AdminGuestVerificati
 import { AdminMediaManager } from '../components/admin/AdminMediaManager';
 import { AdminGamesManager } from '../components/admin/AdminGamesManager';
 import { AdminHeroCarouselManager } from '../components/admin/AdminHeroCarouselManager';
+import { AdminRecurringCustomers } from '../components/admin/AdminRecurringCustomers';
+import { adminNotificationService, AdminInAppNotification } from '../services/adminNotificationService';
+import { AdminNotificationBanner } from '../components/admin/AdminNotificationBanner';
+import { AdminNotificationPanel } from '../components/admin/AdminNotificationPanel';
+import { AdminDiscountSection } from '../components/admin/AdminDiscountSection';
 import { getPricingDescription, calculateBookingPrice } from '../utils/pricing';
+import { getBookingDateStyle, getBookingDateCategory, getKolkataDates } from '../utils/bookingDateCategory';
 import { useAdminLiveSync } from '../hooks/useAdminLiveSync';
 import { canInstallPwa, triggerPwaInstall, isStandaloneApp, subscribeToPwaState } from '../utils/pwaInstall';
 import {
@@ -54,6 +61,7 @@ import {
   ChevronRight,
   Activity,
   Timer,
+  CalendarClock,
 } from 'lucide-react';
 
 interface AdminPageProps {
@@ -65,6 +73,9 @@ interface AdminPageProps {
   targetBookingId?: string;
   targetRef?: string;
   targetType?: string;
+  equipmentId?: string;
+  stationId?: string;
+  inspectionDate?: string;
 }
 
 export const AdminPage: React.FC<AdminPageProps> = ({
@@ -76,21 +87,19 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   targetBookingId,
   targetRef,
   targetType,
+  equipmentId,
+  stationId,
+  inspectionDate,
 }) => {
-  // Passcode / Session Token authentication (sessionStorage ensures credentials expire when browser is closed)
-  const [passcode, setPasscode] = useState<string>(
-    () =>
-      sessionStorage.getItem('giocasa_admin_token') ||
-      sessionStorage.getItem('giocasa_admin_passcode') ||
-      localStorage.getItem('giocasa_admin_passcode') ||
-      ''
-  );
+  // Persistent 30-Day Admin Authentication & Session State
+  const [passcode, setPasscode] = useState<string>(() => adminAuthService.getToken());
   const [passcodeInput, setPasscodeInput] = useState<string>('');
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
+  const [isCheckingAuth, setIsCheckingAuth] = useState<boolean>(true);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  // Tab Navigation: 'stations' | 'verify' | 'games' | 'tournaments' | 'hall-of-fame' | 'players' | 'contact' | 'equipment' | 'reservations' | 'media' | 'hero'
-  const [selectedTab, setSelectedTab] = useState<'stations' | 'verify' | 'games' | 'tournaments' | 'hall-of-fame' | 'players' | 'contact' | 'equipment' | 'reservations' | 'media' | 'hero'>(() => {
+  // Tab Navigation: 'stations' | 'verify' | 'games' | 'tournaments' | 'hall-of-fame' | 'players' | 'contact' | 'equipment' | 'reservations' | 'media' | 'hero' | 'recurring'
+  const [selectedTab, setSelectedTab] = useState<'stations' | 'verify' | 'games' | 'tournaments' | 'hall-of-fame' | 'players' | 'contact' | 'equipment' | 'reservations' | 'media' | 'hero' | 'recurring'>(() => {
     if (adminTab === 'verify') return 'verify';
     if (adminTab === 'games' || adminTab === 'gaming-wall') return 'games';
     if (adminTab === 'reservations') return 'reservations';
@@ -99,6 +108,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     if (adminTab === 'hall-of-fame') return 'hall-of-fame';
     if (adminTab === 'media' || adminTab === 'gallery') return 'media';
     if (adminTab === 'hero' || adminTab === 'hero-carousel') return 'hero';
+    if (adminTab === 'recurring' || adminTab === 'regular-customers') return 'recurring';
     if (adminTab?.startsWith('tournament')) return 'tournaments';
     if (adminTab === 'contact' || adminTab === 'settings') return 'contact';
     return 'stations';
@@ -121,6 +131,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       setSelectedTab('media');
     } else if (adminTab === 'hero' || adminTab === 'hero-carousel') {
       setSelectedTab('hero');
+    } else if (adminTab === 'recurring' || adminTab === 'regular-customers') {
+      setSelectedTab('recurring');
     } else if (adminTab?.startsWith('tournament')) {
       setSelectedTab('tournaments');
     } else if (adminTab === 'contact' || adminTab === 'settings') {
@@ -151,6 +163,68 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const [resourceFilter, setResourceFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
 
+  // Date Filters (Requirement 3: Add Date Filters to All Bookings)
+  const [dateFilterStart, setDateFilterStart] = useState<string>('');
+  const [dateFilterEnd, setDateFilterEnd] = useState<string>('');
+
+  const handleSetTodayFilter = () => {
+    const { todayStr } = getKolkataDates();
+    setDateFilterStart(todayStr);
+    setDateFilterEnd(todayStr);
+  };
+
+  const handleSetTomorrowFilter = () => {
+    const { tomorrowStr } = getKolkataDates();
+    setDateFilterStart(tomorrowStr);
+    setDateFilterEnd(tomorrowStr);
+  };
+
+  const handleSetLaterFilter = () => {
+    const { tomorrowStr } = getKolkataDates();
+    const [year, month, day] = tomorrowStr.split('-').map(Number);
+    const dayAfter = new Date(Date.UTC(year, month - 1, day + 1)).toISOString().slice(0, 10);
+    setDateFilterStart(dayAfter);
+    setDateFilterEnd('');
+  };
+
+  const handleSetYesterdayFilter = () => {
+    const d = new Date();
+    d.setDate(d.getDate() - 1);
+    const yesterday = d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    setDateFilterStart(yesterday);
+    setDateFilterEnd(yesterday);
+  };
+
+  const handleClearDateFilter = () => {
+    setDateFilterStart('');
+    setDateFilterEnd('');
+  };
+
+  // Date category counts for badge counters and quick filtering
+  const dateCategoryCounts = useMemo(() => {
+    const counts = { today: 0, tomorrow: 0, later: 0, past: 0 };
+    for (const b of bookings) {
+      const cat = getBookingDateCategory(b.date);
+      counts[cat]++;
+    }
+    return counts;
+  }, [bookings]);
+
+  // Helper: Live duration and price calculation for manual booking (Pool = ₹4/min)
+  const getManualDurationAndPrice = (resId: string, startTime: string, endTime: string, people: number = 1) => {
+    const res = resources.find(r => r.id === resId);
+    if (!startTime || !endTime) return { duration: 0, price: 0, formattedDuration: '0m', valid: false };
+    const startM = timeToMins(startTime);
+    const endM = timeToMins(endTime);
+    const duration = endM > startM ? endM - startM : (endM < startM ? (24 * 60 - startM) + endM : 0);
+    if (duration <= 0) return { duration: 0, price: 0, formattedDuration: '0m', valid: false };
+    const price = res ? calculateBookingPrice(res.category, duration, people, res.ratePerHour) : 0;
+    const hours = Math.floor(duration / 60);
+    const mins = duration % 60;
+    const formattedDuration = hours > 0 ? `${hours}h ${mins > 0 ? `${mins}m` : ''}`.trim() : `${mins}m`;
+    return { duration, price, formattedDuration, valid: true };
+  };
+
   // Manual Booking Modal
   const [showManualModal, setShowManualModal] = useState<boolean>(false);
   const [manualForm, setManualForm] = useState({
@@ -162,9 +236,13 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     endTime: '15:00',
     durationMinutes: 60,
     numberOfPeople: 1,
-    paymentStatus: 'paid',
+    paymentStatus: 'unpaid' as 'paid' | 'unpaid' | 'pending',
     notes: 'Walk-in guest',
   });
+  const [manualDiscountType, setManualDiscountType] = useState<'percentage' | 'fixed' | 'none'>('none');
+  const [manualDiscountValue, setManualDiscountValue] = useState<number>(0);
+  const [manualDiscountReason, setManualDiscountReason] = useState<string>('');
+  const [manualPaymentMethod, setManualPaymentMethod] = useState<'cash' | 'upi' | 'card' | 'other'>('cash');
   const [manualSubmitting, setManualSubmitting] = useState<boolean>(false);
   const [manualError, setManualError] = useState<string | null>(null);
 
@@ -186,13 +264,54 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     status: 'confirmed' as 'pending' | 'confirmed' | 'active' | 'completed' | 'cancelled',
     notes: '',
   });
+  const [editDiscountType, setEditDiscountType] = useState<'percentage' | 'fixed' | 'none'>('none');
+  const [editDiscountValue, setEditDiscountValue] = useState<number>(0);
+  const [editDiscountReason, setEditDiscountReason] = useState<string>('');
   const [editSubmitting, setEditSubmitting] = useState<boolean>(false);
   const [editError, setEditError] = useState<string | null>(null);
+
+  // Helper: Automatic live price and duration recalculation when editing bookings (Pool = ₹4/min)
+  const handleEditTimeChange = (field: 'startTime' | 'endTime' | 'resourceId', value: string) => {
+    setEditForm(prev => {
+      const updated = { ...prev, [field]: value };
+      const res = resources.find(r => r.id === (field === 'resourceId' ? value : updated.resourceId));
+      const startM = timeToMins(updated.startTime);
+      const endM = timeToMins(updated.endTime);
+      let duration = updated.durationMinutes;
+      if (updated.startTime && updated.endTime) {
+        duration = endM > startM ? endM - startM : (endM < startM ? (24 * 60 - startM) + endM : 0);
+      }
+      if (duration > 0 && res) {
+        const basePrice = calculateBookingPrice(res.category, duration, editingBooking?.numberOfPeople || 1, res.ratePerHour);
+        let discountAmount = 0;
+        if (editDiscountType === 'percentage') {
+          discountAmount = Math.round((basePrice * Math.min(100, Math.max(0, editDiscountValue))) / 100);
+        } else if (editDiscountType === 'fixed') {
+          discountAmount = Math.min(basePrice, Math.max(0, Math.round(editDiscountValue)));
+        }
+        const autoPrice = Math.max(0, basePrice - discountAmount);
+        return {
+          ...updated,
+          durationMinutes: duration,
+          totalAmount: autoPrice,
+        };
+      }
+      return {
+        ...updated,
+        durationMinutes: duration > 0 ? duration : updated.durationMinutes,
+      };
+    });
+  };
 
   // Live Station Details / Inspector Drawer State (Requirement: Equipment Cards Click)
   const [selectedStationDetail, setSelectedStationDetail] = useState<{
     station: AdminOverviewData['liveStations'][0];
     resource?: GamingResource;
+  } | null>(null);
+  const [returnToStationDetail, setReturnToStationDetail] = useState<{
+    station: AdminOverviewData['liveStations'][0];
+    resource?: GamingResource;
+    date: string;
   } | null>(null);
   const [stationDrawerTab, setStationDrawerTab] = useState<'availability' | 'upcoming'>('availability');
   const [stationDetailDate, setStationDetailDate] = useState<string>(() =>
@@ -264,12 +383,132 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   }, [passcode]);
 
   // Open Station Inspector Drawer
-  const handleOpenStationDetails = (station: AdminOverviewData['liveStations'][0], resource?: GamingResource) => {
-    const todayKolkata = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  const handleOpenStationDetails = (station: AdminOverviewData['liveStations'][0], resource?: GamingResource, customDate?: string) => {
+    const todayKolkata = customDate || new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
     setSelectedStationDetail({ station, resource });
     setStationDrawerTab('availability');
     setStationDetailDate(todayKolkata);
     loadStationDetailData(station.id, todayKolkata, true);
+    if (typeof window !== 'undefined') {
+      window.history.replaceState(
+        null,
+        '',
+        `#/admin?adminTab=stations&stationId=${encodeURIComponent(station.id)}&date=${encodeURIComponent(todayKolkata)}`
+      );
+    }
+  };
+
+  const handleCloseStationDetails = () => {
+    setSelectedStationDetail(null);
+    setReturnToStationDetail(null);
+    if (typeof window !== 'undefined') {
+      window.history.replaceState(null, '', '#/admin?adminTab=stations');
+    }
+  };
+
+  const handleOpenManualBookingFromStation = () => {
+    if (!selectedStationDetail) return;
+    const targetStation = selectedStationDetail.station;
+    const targetResource = selectedStationDetail.resource;
+    const targetDate = stationDetailDate;
+
+    // 1. Remember station and date so we can return smoothly after saving or cancelling
+    setReturnToStationDetail({
+      station: targetStation,
+      resource: targetResource,
+      date: targetDate,
+    });
+
+    // 2. Preselect resource ID and date
+    setManualForm((prev) => ({
+      ...prev,
+      resourceId: targetStation.id,
+      date: targetDate,
+      paymentStatus: 'unpaid',
+    }));
+    setManualDiscountType('none');
+    setManualDiscountValue(0);
+    setManualDiscountReason('');
+    setManualPaymentMethod('cash');
+    setManualError(null);
+
+    // 3. Immediately close the station inspector drawer so it is NOT left open behind the booking form
+    setSelectedStationDetail(null);
+
+    // 4. Open manual booking form
+    setShowManualModal(true);
+  };
+
+  const handleOpenManualBookingForStationSlot = (slotStartTime: string, slotEndTime?: string) => {
+    if (!selectedStationDetail) return;
+    const targetStation = selectedStationDetail.station;
+    const targetResource = selectedStationDetail.resource;
+    const targetDate = stationDetailDate;
+
+    // 1. Remember station and date so we can return smoothly after saving or cancelling
+    setReturnToStationDetail({
+      station: targetStation,
+      resource: targetResource,
+      date: targetDate,
+    });
+
+    let duration = 60;
+    let calculatedEnd = '15:00';
+    if (slotEndTime) {
+      const startM = timeToMins(slotStartTime);
+      const endM = timeToMins(slotEndTime);
+      duration = endM > startM ? endM - startM : 60;
+      calculatedEnd = slotEndTime;
+    } else {
+      const startM = timeToMins(slotStartTime);
+      const endM = (startM + 60) % 1440;
+      const h = String(Math.floor(endM / 60)).padStart(2, '0');
+      const m = String(endM % 60).padStart(2, '0');
+      calculatedEnd = `${h}:${m}`;
+    }
+
+    setManualForm({
+      customerName: '',
+      phone: '',
+      resourceId: targetStation.id,
+      date: targetDate,
+      startTime: slotStartTime,
+      endTime: calculatedEnd,
+      durationMinutes: duration,
+      numberOfPeople: 1,
+      paymentStatus: 'unpaid',
+      notes: `Manual booking via Station Inspector (${slotStartTime} slot)`,
+    });
+    setManualDiscountType('none');
+    setManualDiscountValue(0);
+    setManualDiscountReason('');
+    setManualPaymentMethod('cash');
+    setManualError(null);
+
+    // 2. Immediately close the station inspector drawer so it is NOT left open behind the booking form
+    setSelectedStationDetail(null);
+
+    // 3. Open manual booking form
+    setShowManualModal(true);
+  };
+
+  const handleCancelManualBooking = () => {
+    setShowManualModal(false);
+    setManualError(null);
+    if (returnToStationDetail) {
+      const { station, resource, date } = returnToStationDetail;
+      setSelectedStationDetail({ station, resource });
+      setStationDetailDate(date);
+      loadStationDetailData(station.id, date, true);
+      if (typeof window !== 'undefined') {
+        window.history.replaceState(
+          null,
+          '',
+          `#/admin?adminTab=stations&stationId=${encodeURIComponent(station.id)}&date=${encodeURIComponent(date)}`
+        );
+      }
+      setReturnToStationDetail(null);
+    }
   };
 
   // Change Inspection Date
@@ -277,8 +516,28 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     setStationDetailDate(newDate);
     if (selectedStationDetailRef.current) {
       loadStationDetailData(selectedStationDetailRef.current.station.id, newDate, true);
+      if (typeof window !== 'undefined') {
+        window.history.replaceState(
+          null,
+          '',
+          `#/admin?adminTab=stations&stationId=${encodeURIComponent(selectedStationDetailRef.current.station.id)}&date=${encodeURIComponent(newDate)}`
+        );
+      }
     }
   };
+
+  // Restore station inspection drawer context on mount or refresh
+  useEffect(() => {
+    const targetId = stationId || (selectedTab === 'stations' ? equipmentId : undefined);
+    if (targetId && overview?.liveStations && selectedTab === 'stations') {
+      const normalizedTarget = targetId.trim().toLowerCase();
+      const matched = overview.liveStations.find((s) => s.id.toLowerCase() === normalizedTarget);
+      if (matched && (!selectedStationDetail || selectedStationDetail.station.id.toLowerCase() !== normalizedTarget)) {
+        const matchedRes = resources.find((r) => r.id.toLowerCase() === normalizedTarget);
+        handleOpenStationDetails(matched, matchedRes, inspectionDate);
+      }
+    }
+  }, [stationId, equipmentId, overview, resources, selectedTab, inspectionDate]);
 
   // Fast Switch between Stations in Drawer
   const handleSwitchStationDetail = (targetStationId: string) => {
@@ -334,6 +593,21 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     }
   };
 
+  // Deep Links & Notification Redirection States
+  const [activeTargetBookingId, setActiveTargetBookingId] = useState<string | null>(() => targetBookingId || null);
+  const [activeTargetRef, setActiveTargetRef] = useState<string | null>(() => targetRef || null);
+  const [activeTargetType, setActiveTargetType] = useState<string | null>(() => targetType || null);
+  const [activeAdminTab, setActiveAdminTab] = useState<string | null>(() => adminTab || null);
+  const [activeTournamentId, setActiveTournamentId] = useState<string | null>(() => adminTournamentId || null);
+
+  useEffect(() => {
+    if (targetBookingId) setActiveTargetBookingId(targetBookingId);
+    if (targetRef) setActiveTargetRef(targetRef);
+    if (targetType) setActiveTargetType(targetType);
+    if (adminTab) setActiveAdminTab(adminTab);
+    if (adminTournamentId) setActiveTournamentId(adminTournamentId);
+  }, [targetBookingId, targetRef, targetType, adminTab, adminTournamentId]);
+
   // Deep Links & Notification Redirection
   useEffect(() => {
     if (targetBookingId) {
@@ -346,17 +620,122 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     }
   }, [targetBookingId, targetType, targetRef]);
 
+  // Admin Notification Center Panel state
+  const [showNotificationPanel, setShowNotificationPanel] = useState<boolean>(false);
+  const [unreadNotificationCount, setUnreadNotificationCount] = useState<number>(() =>
+    adminNotificationService.getUnreadCount()
+  );
+
+  useEffect(() => {
+    return adminNotificationService.subscribe(() => {
+      setUnreadNotificationCount(adminNotificationService.getUnreadCount());
+    });
+  }, []);
+
+  // Open exact database record from in-app notification banner or panel
+  const handleOpenNotificationRecord = (notification: AdminInAppNotification) => {
+    if (notification.type === 'booking') {
+      setSelectedTab('stations');
+      setSearchQuery(notification.mongoId);
+      const found = bookings.find(
+        (b) => b.id.trim().toLowerCase() === notification.mongoId.trim().toLowerCase()
+      );
+      if (found) {
+        handleOpenEditBooking(found);
+      } else {
+        bookingApi
+          .getAdminBookings(passcode, { search: notification.mongoId })
+          .then((res) => {
+            const match =
+              res.find((b) => b.id.trim().toLowerCase() === notification.mongoId.trim().toLowerCase()) ||
+              res[0];
+            if (match) {
+              setBookings((prev) => (prev.some((b) => b.id === match.id) ? prev : [match, ...prev]));
+              handleOpenEditBooking(match);
+            }
+          })
+          .catch(() => {});
+      }
+    } else if (notification.type === 'dining' || notification.type === 'event') {
+      setSelectedTab('reservations');
+      setActiveTargetType(notification.type === 'event' ? 'events' : 'dining');
+      setActiveTargetRef(notification.mongoId);
+    } else if (notification.type === 'tournament') {
+      setSelectedTab('tournaments');
+      setActiveAdminTab('tournament-registrations');
+      setActiveTargetRef(notification.mongoId);
+    }
+  };
+
+  // Automatically open target booking details when loaded
+  useEffect(() => {
+    if (!activeTargetBookingId || !isAuthenticated || !passcode) return;
+
+    const targetIdLower = activeTargetBookingId.trim().toLowerCase();
+    const found = bookings.find((b) => b.id.trim().toLowerCase() === targetIdLower);
+
+    if (found) {
+      setSelectedTab('stations');
+      setSearchQuery(found.id);
+      handleOpenEditBooking(found);
+      setActiveTargetBookingId(null);
+      // Clean query parameter from URL so browser refresh NEVER replays this popup
+      if (typeof window !== 'undefined' && window.location.hash.includes('bookingId=')) {
+        const cleanHash = window.location.hash.split('?')[0];
+        window.history.replaceState(null, '', cleanHash);
+      }
+    } else if (!loading) {
+      // Query admin bookings endpoint specifically for this booking if not in current list
+      bookingApi.getAdminBookings(passcode, { search: activeTargetBookingId })
+        .then((results) => {
+          const match = results.find((b) => b.id.trim().toLowerCase() === targetIdLower) || results[0];
+          if (match) {
+            setSelectedTab('stations');
+            setSearchQuery(match.id);
+            setBookings((prev) => {
+              if (prev.some((b) => b.id === match.id)) return prev;
+              return [match, ...prev];
+            });
+            handleOpenEditBooking(match);
+            if (typeof window !== 'undefined' && window.location.hash.includes('bookingId=')) {
+              const cleanHash = window.location.hash.split('?')[0];
+              window.history.replaceState(null, '', cleanHash);
+            }
+          }
+        })
+        .catch((err) => {
+          console.warn('Could not auto-open target booking:', err);
+        })
+        .finally(() => {
+          setActiveTargetBookingId(null);
+        });
+    }
+  }, [activeTargetBookingId, bookings, isAuthenticated, passcode, loading]);
+
   // Listen for service worker notification click navigation events
   useEffect(() => {
     const handleSwMessage = (e: MessageEvent) => {
       if (e.data?.type === 'GIOCASA_NOTIFICATION_NAVIGATE') {
         const { data } = e.data;
-        if (data?.type === 'booking' && data.reference) {
-          setSelectedTab('stations');
-          setSearchQuery(data.reference);
+        if (data?.type === 'booking') {
+          const bId = data.bookingId || data.reference;
+          if (bId) {
+            setSelectedTab('stations');
+            setSearchQuery(bId);
+            setActiveTargetBookingId(bId);
+          }
         } else if (data?.type === 'dining' || data?.type === 'event') {
+          const sub = data.type === 'event' ? 'events' : 'dining';
+          setActiveTargetType(sub);
+          setActiveTargetRef(data.reference);
           setSelectedTab('reservations');
         } else if (data?.type === 'tournament') {
+          setActiveTargetType('tournament');
+          setActiveTargetRef(data.reference);
+          setActiveAdminTab('tournament-registrations');
+          if (data.tournamentId) {
+            setActiveTournamentId(data.tournamentId);
+          }
           setSelectedTab('tournaments');
         }
       }
@@ -386,12 +765,58 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     }
   };
 
-  // Attempt login with stored passcode or verify
+  // Startup session check & 30-day persistent session restoration
   useEffect(() => {
-    if (passcode) {
-      loadDashboard(passcode);
-    }
-  }, [passcode]);
+    let isMounted = true;
+
+    const initializeAuth = async () => {
+      setIsCheckingAuth(true);
+      try {
+        const result = await adminAuthService.checkAuthOnStartup();
+        if (!isMounted) return;
+
+        if (result.isAuthenticated && result.token) {
+          setPasscode(result.token);
+          setIsAuthenticated(true);
+          await loadDashboard(result.token);
+        } else {
+          setIsAuthenticated(false);
+        }
+      } catch (err: any) {
+        if (!isMounted) return;
+        setIsAuthenticated(false);
+      } finally {
+        if (isMounted) {
+          setIsCheckingAuth(false);
+        }
+      }
+    };
+
+    initializeAuth();
+
+    // Listen for token refresh events across the app
+    const handleTokenRefreshed = (e: any) => {
+      if (e?.detail?.token && isMounted) {
+        setPasscode(e.detail.token);
+      }
+    };
+
+    const handleLoggedOut = () => {
+      if (isMounted) {
+        setPasscode('');
+        setIsAuthenticated(false);
+      }
+    };
+
+    window.addEventListener('giocasa_admin_token_refreshed', handleTokenRefreshed);
+    window.addEventListener('giocasa_admin_logged_out', handleLoggedOut);
+
+    return () => {
+      isMounted = false;
+      window.removeEventListener('giocasa_admin_token_refreshed', handleTokenRefreshed);
+      window.removeEventListener('giocasa_admin_logged_out', handleLoggedOut);
+    };
+  }, []);
 
   const loadDashboard = async (code: string) => {
     setLoading(true);
@@ -406,6 +831,10 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       setOverview(ovData);
       setBookings(bkData);
       setResources(resData);
+      // Seed initial bookings snapshot to avoid re-notifying already existing records on page refresh
+      adminNotificationService.initializeSnapshot(bkData);
+      // Fetch latest persistent notifications from MongoDB
+      adminNotificationService.fetchLatestNotifications(code);
 
       // Keep Station Detail drawer live synced if open
       if (selectedStationDetailRef.current) {
@@ -419,16 +848,13 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         await loadStationDetailData(curId, curDate, false);
       }
       setIsAuthenticated(true);
-      sessionStorage.setItem('giocasa_admin_token', code);
-      // Clean up plaintext legacy storage
-      localStorage.removeItem('giocasa_admin_passcode');
     } catch (err: any) {
-      setIsAuthenticated(false);
-      // Clear any stale token so the login form is shown immediately
-      sessionStorage.removeItem('giocasa_admin_token');
-      sessionStorage.removeItem('giocasa_admin_passcode');
-      localStorage.removeItem('giocasa_admin_passcode');
-      setAuthError('Invalid Admin Passcode or session expired.');
+      if (err?.status === 401 || err?.message?.includes('401') || err?.message?.includes('Unauthorized')) {
+        setIsAuthenticated(false);
+        setAuthError('Invalid Admin Passcode or session expired.');
+      } else {
+        setError(err?.message || 'Failed to connect to operations server.');
+      }
     } finally {
       setLoading(false);
     }
@@ -450,15 +876,21 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       setOverview(ovData);
       setBookings(bkData);
       setResources(resData);
+      // Process live incoming bookings and trigger alert ONLY if genuinely new booking arrived
+      adminNotificationService.processLiveBookings(bkData);
+      // Keep persistent admin notification drawer in sync with MongoDB
+      adminNotificationService.fetchLatestNotifications(passcode);
     } catch (err: any) {
-      if (err?.message?.includes('401') || err?.message?.includes('Unauthorized') || err?.message?.includes('Session expired')) {
-        // Clear the stale token immediately so we stop sending dead requests
-        sessionStorage.removeItem('giocasa_admin_token');
-        sessionStorage.removeItem('giocasa_admin_passcode');
-        localStorage.removeItem('giocasa_admin_passcode');
-        setPasscode('');
-        setIsAuthenticated(false);
-        setAuthError('Session expired. Please log in again.');
+      if (err?.status === 401 || err?.message?.includes('401') || err?.message?.includes('Unauthorized') || err?.message?.includes('Session expired')) {
+        try {
+          const refreshed = await adminAuthService.refreshSession();
+          setPasscode(refreshed.token);
+          return;
+        } catch {
+          setPasscode('');
+          setIsAuthenticated(false);
+          setAuthError('Session expired. Please log in again.');
+        }
       }
       throw err;
     }
@@ -479,26 +911,20 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     setLoading(true);
 
     try {
-      // Authenticate with server to issue a secure 12-hour session token
-      const result = await bookingApi.adminLogin(candidate);
-      const token = result.token;
-      setPasscode(token);
-      sessionStorage.setItem('giocasa_admin_token', token);
-      localStorage.removeItem('giocasa_admin_passcode');
-      await loadDashboard(token);
+      // Authenticate with server to issue a secure 30-day persistent session token
+      const session = await adminAuthService.login(candidate);
+      setPasscode(session.token);
+      setIsAuthenticated(true);
+      await loadDashboard(session.token);
     } catch (err: any) {
       setAuthError(err.message || 'Invalid Admin Passcode.');
+    } finally {
       setLoading(false);
     }
   };
 
   const handleLogout = async () => {
-    if (passcode) {
-      await bookingApi.adminLogout(passcode);
-    }
-    sessionStorage.removeItem('giocasa_admin_token');
-    sessionStorage.removeItem('giocasa_admin_passcode');
-    localStorage.removeItem('giocasa_admin_passcode');
+    await adminAuthService.logout();
     setPasscode('');
     setIsAuthenticated(false);
     setAuthError(null);
@@ -530,10 +956,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       const result = await bookingApi.changeAdminPasscode(currentPasscodeInput.trim(), newPasscodeInput.trim());
       const freshToken = result.data?.token;
       if (freshToken) {
-        // Save the fresh token so this device stays logged in without re-authenticating
         setPasscode(freshToken);
-        sessionStorage.setItem('giocasa_admin_token', freshToken);
-        localStorage.removeItem('giocasa_admin_passcode');
       }
       setPasscodeModalSuccess('Admin passcode updated. All other devices have been logged out.');
       setTimeout(() => {
@@ -670,20 +1093,30 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       status: (booking.status as any) || 'confirmed',
       notes: booking.notes || '',
     });
+    setEditDiscountType(booking.discountType || 'none');
+    setEditDiscountValue(booking.discountValue || 0);
+    setEditDiscountReason(booking.discountReason || '');
   };
 
-  // Recalculate price in Edit Modal
+  // Recalculate price in Edit Modal (Pool = ₹4/min)
   const handleRecalculateEditPrice = () => {
     const res = resources.find(r => r.id === editForm.resourceId);
     if (!res) return;
     const startM = timeToMins(editForm.startTime);
     const endM = timeToMins(editForm.endTime);
-    const duration = endM > startM ? endM - startM : editForm.durationMinutes;
-    const calcCost = calculateBookingPrice(res.category, duration, editingBooking?.numberOfPeople || 1, res.ratePerHour);
+    const duration = endM > startM ? endM - startM : (endM < startM ? (24 * 60 - startM) + endM : editForm.durationMinutes);
+    const basePrice = calculateBookingPrice(res.category, duration, editingBooking?.numberOfPeople || 1, res.ratePerHour);
+    let discountAmount = 0;
+    if (editDiscountType === 'percentage') {
+      discountAmount = Math.round((basePrice * Math.min(100, Math.max(0, editDiscountValue))) / 100);
+    } else if (editDiscountType === 'fixed') {
+      discountAmount = Math.min(basePrice, Math.max(0, Math.round(editDiscountValue)));
+    }
+    const finalAmount = Math.max(0, basePrice - discountAmount);
     setEditForm(prev => ({
       ...prev,
       durationMinutes: duration,
-      totalAmount: calcCost,
+      totalAmount: finalAmount,
     }));
   };
 
@@ -694,17 +1127,37 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
     const startM = timeToMins(editForm.startTime);
     const endM = timeToMins(editForm.endTime);
-    if (endM <= startM) {
-      setEditError('End time must be strictly after start time.');
+    const durationMinutes = endM > startM ? endM - startM : (endM < startM ? (24 * 60 - startM) + endM : 0);
+    if (durationMinutes <= 0) {
+      setEditError('End time must be after start time.');
       return;
     }
+
+    const res = resources.find(r => r.id === editForm.resourceId);
+    const baseOriginalPrice = res
+      ? calculateBookingPrice(res.category, durationMinutes, editingBooking.numberOfPeople || 1, res.ratePerHour)
+      : (editingBooking.originalPrice || editForm.totalAmount);
+
+    let discountAmount = 0;
+    if (editDiscountType === 'percentage') {
+      discountAmount = Math.round((baseOriginalPrice * Math.min(100, Math.max(0, editDiscountValue))) / 100);
+    } else if (editDiscountType === 'fixed') {
+      discountAmount = Math.min(baseOriginalPrice, Math.max(0, Math.round(editDiscountValue)));
+    }
+    const finalTotalAmount = Math.max(0, baseOriginalPrice - discountAmount);
 
     setEditSubmitting(true);
     setEditError(null);
     try {
       await bookingApi.editBooking(passcode, editingBooking.id, {
         ...editForm,
-        durationMinutes: endM - startM,
+        durationMinutes,
+        originalPrice: baseOriginalPrice,
+        totalAmount: finalTotalAmount,
+        discountType: editDiscountType,
+        discountValue: editDiscountValue,
+        discountAmount,
+        discountReason: editDiscountReason || undefined,
       });
       setEditingBooking(null);
       await loadDashboard(passcode);
@@ -720,7 +1173,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     }
   };
 
-  // Submit Manual Booking
+  // Submit Manual Booking (Requirement 2: Start Time and End Time)
   const handleCreateManualBooking = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!manualForm.customerName || !manualForm.phone || !manualForm.resourceId) {
@@ -728,38 +1181,92 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       return;
     }
 
+    const { duration, price, valid } = getManualDurationAndPrice(
+      manualForm.resourceId,
+      manualForm.startTime,
+      manualForm.endTime,
+      manualForm.numberOfPeople
+    );
+
+    if (!valid || duration <= 0) {
+      setManualError('End time must be after start time.');
+      return;
+    }
+
+    let discountAmount = 0;
+    if (manualDiscountType === 'percentage') {
+      discountAmount = Math.round((price * Math.min(100, Math.max(0, manualDiscountValue))) / 100);
+    } else if (manualDiscountType === 'fixed') {
+      discountAmount = Math.min(price, Math.max(0, Math.round(manualDiscountValue)));
+    }
+    const finalPayable = Math.max(0, price - discountAmount);
+
     setManualSubmitting(true);
     setManualError(null);
     try {
-      await bookingApi.createManualBooking(passcode, manualForm);
+      await bookingApi.createManualBooking(passcode, {
+        ...manualForm,
+        durationMinutes: duration,
+        originalPrice: price,
+        totalAmount: finalPayable,
+        discountType: manualDiscountType,
+        discountValue: manualDiscountValue,
+        discountAmount,
+        discountReason: manualDiscountReason || undefined,
+        paymentMethod: manualPaymentMethod,
+      });
       setShowManualModal(false);
-      if (selectedStationDetailRef.current) {
+
+      // Return directly to the station inspection drawer for the same station
+      if (returnToStationDetail) {
+        const { station, resource, date } = returnToStationDetail;
+        setSelectedStationDetail({ station, resource });
+        setStationDetailDate(date);
+        await loadStationDetailData(station.id, date, false);
+        if (typeof window !== 'undefined') {
+          window.history.replaceState(
+            null,
+            '',
+            `#/admin?adminTab=stations&stationId=${encodeURIComponent(station.id)}&date=${encodeURIComponent(date)}`
+          );
+        }
+        setReturnToStationDetail(null);
+      } else if (selectedStationDetailRef.current) {
         loadStationDetailData(selectedStationDetailRef.current.station.id, stationDetailDateRef.current, false);
       }
+
       setManualForm({
         customerName: '',
         phone: '',
         resourceId: resources[0]?.id || '',
         date: new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }),
         startTime: '14:00',
-        endTime: '',
+        endTime: '15:00',
         durationMinutes: 60,
         numberOfPeople: 1,
-        paymentStatus: 'paid',
+        paymentStatus: 'unpaid',
         notes: 'Walk-in guest',
       });
-      loadDashboard(passcode);
+      setManualDiscountType('none');
+      setManualDiscountValue(0);
+      setManualDiscountReason('');
+      setManualPaymentMethod('cash');
+      await loadDashboard(passcode);
+      setActionFeedback({ type: 'success', message: 'Manual booking created successfully!' });
+      setTimeout(() => setActionFeedback(null), 4000);
     } catch (err: any) {
-      setManualError(err.message || 'Slot conflict or server error.');
+      setManualError(err.message || 'Slot conflict or failed to create manual booking.');
     } finally {
       setManualSubmitting(false);
     }
   };
 
-  // Filter Bookings
+  // Filter Bookings (Requirement 3: Date Filters)
   const filteredBookings = bookings.filter((b) => {
     if (statusFilter !== 'all' && b.status !== statusFilter) return false;
     if (resourceFilter !== 'all' && b.resourceId !== resourceFilter) return false;
+    if (dateFilterStart && b.date && b.date < dateFilterStart) return false;
+    if (dateFilterEnd && b.date && b.date > dateFilterEnd) return false;
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
       return (
@@ -886,7 +1393,40 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     }
   };
 
-  // IF NOT AUTHENTICATED -> SHOW PASSCODE SCREEN
+  // 1. IF CHECKING AUTH ON APP STARTUP -> SHOW REFINED OPERATIONS LOADING SCREEN (PREVENT LOGIN REDIRECT FLASH)
+  if (isCheckingAuth) {
+    return (
+      <div className="min-h-screen bg-brand-dark flex flex-col items-center justify-center p-4">
+        <div className="max-w-md w-full bg-brand-surface border border-brand-border rounded-3xl p-8 sm:p-10 shadow-2xl text-center space-y-5 animate-fade-in">
+          <div className="relative w-16 h-16 mx-auto">
+            <div className="absolute inset-0 rounded-2xl bg-brand-gold/15 border border-brand-gold/30 animate-ping opacity-60" />
+            <div className="relative w-16 h-16 rounded-2xl bg-brand-gold/15 border border-brand-gold/50 flex items-center justify-center text-brand-gold shadow-lg shadow-brand-gold/10">
+              <ShieldCheck className="w-8 h-8 text-brand-gold" />
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <span className="text-[10px] font-mono uppercase tracking-widest text-brand-gold font-bold">
+              GIOCASA OPERATIONS GATE
+            </span>
+            <h2 className="font-serif text-xl sm:text-2xl font-bold text-brand-cream">
+              Restoring Admin Session
+            </h2>
+            <p className="text-xs text-brand-subtle font-mono">
+              Verifying persistent 30-day authentication...
+            </p>
+          </div>
+
+          <div className="flex items-center justify-center gap-2 pt-2 text-xs font-mono text-brand-subtle">
+            <RefreshCw className="w-4 h-4 text-brand-gold animate-spin" />
+            <span>Connecting to live operations hub...</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 2. IF NOT AUTHENTICATED -> SHOW PASSCODE SCREEN
   if (!isAuthenticated) {
     return (
       <div className="min-h-screen bg-brand-dark flex items-center justify-center p-4">
@@ -957,6 +1497,23 @@ export const AdminPage: React.FC<AdminPageProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
+            <button
+              onClick={() => {
+                setShowNotificationPanel(true);
+                adminNotificationService.fetchLatestNotifications(passcode);
+              }}
+              className="relative px-3.5 py-2 rounded-xl bg-brand-surface border border-brand-border hover:border-brand-gold/50 text-brand-subtle hover:text-brand-cream text-xs font-mono flex items-center gap-1.5 transition-colors cursor-pointer"
+              title="View Notifications & Live Alerts"
+            >
+              <Bell className="w-3.5 h-3.5 text-brand-gold" />
+              <span className="hidden sm:inline">Notifications</span>
+              {unreadNotificationCount > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-[#C85A32] text-white text-[10px] font-bold font-mono">
+                  {unreadNotificationCount}
+                </span>
+              )}
+            </button>
+
             <button
               onClick={() => {
                 setSelectedTab('contact');
@@ -1239,6 +1796,21 @@ export const AdminPage: React.FC<AdminPageProps> = ({
             <Sliders className="w-4 h-4 text-brand-gold" />
             <span>Hero Carousel</span>
           </button>
+
+          <button
+            onClick={() => {
+              setSelectedTab('recurring');
+              onNavigate('admin', { adminTab: 'recurring' });
+            }}
+            className={`flex items-center gap-2 px-4 py-3 border-b-2 font-mono text-xs uppercase tracking-wider transition-all whitespace-nowrap ${
+              selectedTab === 'recurring'
+                ? 'border-brand-gold text-brand-gold font-bold bg-brand-surface/40 rounded-t-xl'
+                : 'border-transparent text-brand-subtle hover:text-brand-cream hover:border-brand-border'
+            }`}
+          >
+            <CalendarClock className="w-4 h-4 text-brand-gold" />
+            <span>Regular Customers</span>
+          </button>
         </div>
 
         {selectedTab === 'stations' && (
@@ -1490,6 +2062,172 @@ export const AdminPage: React.FC<AdminPageProps> = ({
             </div>
           </div>
 
+          {/* Date Filter Toolbar & Color Coding Controls */}
+          {(() => {
+            const { todayStr, tomorrowStr } = getKolkataDates();
+            const isTodayActive = dateFilterStart === todayStr && dateFilterEnd === todayStr;
+            const isTomorrowActive = dateFilterStart === tomorrowStr && dateFilterEnd === tomorrowStr;
+            const isLaterActive = Boolean(dateFilterStart && dateFilterStart > tomorrowStr);
+
+            return (
+              <div className="p-3.5 rounded-2xl bg-brand-surfaceElevated/40 border border-brand-border/60 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-mono text-brand-subtle flex items-center gap-1.5 mr-1">
+                      <Calendar className="w-3.5 h-3.5 text-brand-gold" />
+                      <span>Filter:</span>
+                    </span>
+
+                    <div className="flex items-center gap-1.5 bg-brand-surface border border-brand-border rounded-xl px-2.5 py-1">
+                      <span className="text-[10px] font-mono uppercase text-brand-subtle">From</span>
+                      <input
+                        type="date"
+                        value={dateFilterStart}
+                        onChange={(e) => setDateFilterStart(e.target.value)}
+                        className="bg-transparent text-xs text-brand-cream font-mono focus:outline-none"
+                        title="Filter from booking date"
+                      />
+                    </div>
+
+                    <div className="flex items-center gap-1.5 bg-brand-surface border border-brand-border rounded-xl px-2.5 py-1">
+                      <span className="text-[10px] font-mono uppercase text-brand-subtle">To</span>
+                      <input
+                        type="date"
+                        value={dateFilterEnd}
+                        onChange={(e) => setDateFilterEnd(e.target.value)}
+                        className="bg-transparent text-xs text-brand-cream font-mono focus:outline-none"
+                        title="Filter to booking date"
+                      />
+                    </div>
+
+                    {/* Quick Preset Buttons with Distinct Color Coding */}
+                    <div className="flex items-center gap-1.5 ml-1 flex-wrap">
+                      {/* Today Filter Button (Amber) */}
+                      <button
+                        type="button"
+                        onClick={handleSetTodayFilter}
+                        className={`px-3 py-1 rounded-xl text-xs font-mono font-bold transition-all flex items-center gap-1.5 ${
+                          isTodayActive
+                            ? 'bg-amber-500 text-brand-dark ring-2 ring-amber-400 shadow-md scale-105'
+                            : 'bg-amber-500/10 border border-amber-500/40 text-amber-300 hover:bg-amber-500/20'
+                        }`}
+                        title="Show bookings for today (Amber)"
+                      >
+                        <span className="w-2 h-2 rounded-full bg-amber-400 ring-2 ring-amber-400/40 animate-pulse" />
+                        <span>Today</span>
+                        <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
+                          isTodayActive ? 'bg-black/30 text-white' : 'bg-amber-500/25 text-amber-300'
+                        }`}>
+                          {dateCategoryCounts.today}
+                        </span>
+                      </button>
+
+                      {/* Tomorrow Filter Button (Cyan) */}
+                      <button
+                        type="button"
+                        onClick={handleSetTomorrowFilter}
+                        className={`px-3 py-1 rounded-xl text-xs font-mono font-bold transition-all flex items-center gap-1.5 ${
+                          isTomorrowActive
+                            ? 'bg-cyan-400 text-cyan-950 ring-2 ring-cyan-300 shadow-md scale-105'
+                            : 'bg-cyan-500/10 border border-cyan-500/40 text-cyan-300 hover:bg-cyan-500/20'
+                        }`}
+                        title="Show bookings for tomorrow (Cyan)"
+                      >
+                        <span className="w-2 h-2 rounded-full bg-cyan-400 ring-2 ring-cyan-400/40" />
+                        <span>Tomorrow</span>
+                        <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
+                          isTomorrowActive ? 'bg-black/30 text-white' : 'bg-cyan-500/25 text-cyan-300'
+                        }`}>
+                          {dateCategoryCounts.tomorrow}
+                        </span>
+                      </button>
+
+                      {/* Later Filter Button (Purple) */}
+                      <button
+                        type="button"
+                        onClick={handleSetLaterFilter}
+                        className={`px-3 py-1 rounded-xl text-xs font-mono font-bold transition-all flex items-center gap-1.5 ${
+                          isLaterActive
+                            ? 'bg-purple-500 text-white ring-2 ring-purple-300 shadow-md scale-105'
+                            : 'bg-purple-500/10 border border-purple-500/40 text-purple-300 hover:bg-purple-500/20'
+                        }`}
+                        title="Show bookings for later (Purple)"
+                      >
+                        <span className="w-2 h-2 rounded-full bg-purple-400 ring-2 ring-purple-400/40" />
+                        <span>Later</span>
+                        <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
+                          isLaterActive ? 'bg-black/30 text-white' : 'bg-purple-500/25 text-purple-300'
+                        }`}>
+                          {dateCategoryCounts.later}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleSetYesterdayFilter}
+                        className="px-2.5 py-1 rounded-xl bg-brand-surface border border-brand-border text-brand-subtle hover:text-brand-cream text-xs font-mono transition-colors"
+                        title="Show bookings for yesterday"
+                      >
+                        Yesterday
+                      </button>
+
+                      {(dateFilterStart || dateFilterEnd) && (
+                        <button
+                          type="button"
+                          onClick={handleClearDateFilter}
+                          className="px-2.5 py-1 rounded-xl text-xs font-mono text-red-400 hover:text-red-300 hover:bg-red-500/10 transition-colors"
+                          title="Clear date filters"
+                        >
+                          Clear Date
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Active Range Summary */}
+                  {(dateFilterStart || dateFilterEnd) && (
+                    <div className="text-[11px] font-mono text-brand-gold bg-brand-gold/10 border border-brand-gold/30 px-2.5 py-1 rounded-lg flex items-center gap-1.5">
+                      <span>Date Range:</span>
+                      <span className="font-bold text-brand-cream">
+                        {dateFilterStart || 'Start'} → {dateFilterEnd || 'End'}
+                      </span>
+                      <span>({filteredBookings.length} bookings)</span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Color Legend Bar */}
+                <div className="pt-2 border-t border-brand-border/40 flex flex-wrap items-center justify-between text-[11px] font-mono text-brand-subtle gap-2">
+                  <div className="flex items-center gap-3 sm:gap-4 flex-wrap">
+                    <span className="text-[10px] uppercase tracking-wider text-brand-subtle/80 font-bold">
+                      Date Colors:
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 text-amber-300">
+                      <span className="w-2 h-2 rounded-full bg-amber-400 ring-2 ring-amber-400/30" />
+                      <span>Today ({dateCategoryCounts.today})</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 text-cyan-300">
+                      <span className="w-2 h-2 rounded-full bg-cyan-400 ring-2 ring-cyan-400/30" />
+                      <span>Tomorrow ({dateCategoryCounts.tomorrow})</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 text-purple-300">
+                      <span className="w-2 h-2 rounded-full bg-purple-400 ring-2 ring-purple-400/30" />
+                      <span>Later ({dateCategoryCounts.later})</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 text-stone-400">
+                      <span className="w-2 h-2 rounded-full bg-stone-500" />
+                      <span>Past ({dateCategoryCounts.past})</span>
+                    </span>
+                  </div>
+
+                  <span className="text-[10px] text-brand-subtle/70">
+                    Kolkata Time (IST)
+                  </span>
+                </div>
+              </div>
+            );
+          })()}
+
           {/* Action Feedback Notification */}
           {actionFeedback && (
             <div
@@ -1577,51 +2315,93 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                 <tbody className="divide-y divide-brand-border/40 font-mono">
                   {filteredBookings.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="p-8 text-center text-brand-subtle font-sans">
-                        No bookings match your current filter.
+                      <td colSpan={8} className="p-10 text-center text-brand-subtle font-sans">
+                        <div className="max-w-sm mx-auto space-y-2">
+                          <Calendar className="w-8 h-8 mx-auto text-brand-subtle/50 mb-2" />
+                          <p className="text-sm font-semibold text-brand-cream">No Bookings Found</p>
+                          <p className="text-xs text-brand-subtle">
+                            {(dateFilterStart || dateFilterEnd)
+                              ? `No bookings scheduled between ${dateFilterStart || 'start'} and ${dateFilterEnd || 'end'}.`
+                              : 'No bookings match your current search and filter criteria.'}
+                          </p>
+                          {(dateFilterStart || dateFilterEnd || statusFilter !== 'all' || resourceFilter !== 'all' || searchQuery) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                handleClearDateFilter();
+                                setStatusFilter('all');
+                                setResourceFilter('all');
+                                setSearchQuery('');
+                              }}
+                              className="mt-2 px-3 py-1.5 rounded-lg bg-brand-surfaceElevated border border-brand-border text-brand-gold text-xs font-mono hover:bg-brand-surface transition-all cursor-pointer"
+                            >
+                              Reset All Filters
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ) : (
-                    filteredBookings.map((b) => (
-                      <tr
-                        key={b.id}
-                        className={`transition-colors ${
-                          selectedBookingIds.has(b.id)
-                            ? 'bg-brand-terracotta/10 border-l-2 border-brand-terracotta'
-                            : 'hover:bg-brand-surfaceElevated/50'
-                        }`}
-                      >
-                        <td className="p-3.5 text-center">
-                          <button
-                            type="button"
-                            onClick={() => handleToggleSelectBooking(b.id)}
-                            className="text-brand-subtle hover:text-brand-gold transition-colors focus:outline-none"
-                          >
-                            {selectedBookingIds.has(b.id) ? (
-                              <CheckSquare className="w-4 h-4 text-brand-gold" />
-                            ) : (
-                              <Square className="w-4 h-4 text-brand-subtle/50" />
+                    filteredBookings.map((b) => {
+                      const dateStyle = getBookingDateStyle(b.date);
+                      return (
+                        <tr
+                          key={b.id}
+                          className={`transition-colors ${dateStyle.rowBorderClass} ${
+                            selectedBookingIds.has(b.id)
+                              ? 'bg-brand-terracotta/20 ring-1 ring-brand-terracotta/50'
+                              : dateStyle.rowBgClass
+                          }`}
+                        >
+                          <td className="p-3.5 text-center">
+                            <button
+                              type="button"
+                              onClick={() => handleToggleSelectBooking(b.id)}
+                              className="text-brand-subtle hover:text-brand-gold transition-colors focus:outline-none"
+                            >
+                              {selectedBookingIds.has(b.id) ? (
+                                <CheckSquare className="w-4 h-4 text-brand-gold" />
+                              ) : (
+                                <Square className="w-4 h-4 text-brand-subtle/50" />
+                              )}
+                            </button>
+                          </td>
+                          <td className="p-3.5">
+                            <span className="font-bold text-brand-gold">{b.id}</span>
+                            <span className="font-sans font-semibold text-brand-cream block">{b.customerName}</span>
+                            <span className="text-[10px] text-brand-subtle">{b.phone}</span>
+                          </td>
+                          <td className="p-3.5">
+                            <span className="font-sans font-medium text-brand-cream">{b.resourceName}</span>
+                            <span className="text-[10px] text-brand-subtle block">{b.numberOfPeople} Players</span>
+                          </td>
+                          <td className="p-3.5">
+                            <div className="flex items-center gap-1.5 mb-1 flex-wrap">
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase tracking-wider ${dateStyle.badgeClass}`}
+                              >
+                                <span className={`w-1.5 h-1.5 rounded-full ${dateStyle.dotColorClass}`} />
+                                <span>{dateStyle.label}</span>
+                              </span>
+                              <span className="text-xs font-mono text-brand-cream font-medium">{b.date}</span>
+                            </div>
+                            <span className="text-brand-gold block font-bold font-mono text-xs">
+                              {formatTime12(b.startTime)} – {formatTime12(b.endTime || '')}
+                            </span>
+                          </td>
+                          <td className="p-3.5 text-brand-cream">{b.durationMinutes} mins</td>
+                        <td className="p-3.5">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-bold text-brand-gold">₹{b.totalAmount}</span>
+                            {b.discountAmount && b.discountAmount > 0 && (
+                              <span
+                                title={`Original: ₹${b.originalPrice || b.originalAmount || b.totalAmount} (-₹${b.discountAmount} ${b.discountType === 'percentage' ? `${b.discountValue}%` : `₹${b.discountValue}`}${b.discountReason ? ` • ${b.discountReason}` : ''})`}
+                                className="px-1.5 py-0.5 rounded text-[9px] font-mono font-bold bg-amber-500/20 border border-amber-500/40 text-amber-300"
+                              >
+                                -₹{b.discountAmount}
+                              </span>
                             )}
-                          </button>
-                        </td>
-                        <td className="p-3.5">
-                          <span className="font-bold text-brand-gold">{b.id}</span>
-                          <span className="font-sans font-semibold text-brand-cream block">{b.customerName}</span>
-                          <span className="text-[10px] text-brand-subtle">{b.phone}</span>
-                        </td>
-                        <td className="p-3.5">
-                          <span className="font-sans font-medium text-brand-cream">{b.resourceName}</span>
-                          <span className="text-[10px] text-brand-subtle block">{b.numberOfPeople} Players</span>
-                        </td>
-                        <td className="p-3.5">
-                          <span className="text-brand-cream">{b.date}</span>
-                          <span className="text-brand-gold block font-bold">
-                            {formatTime12(b.startTime)} – {formatTime12(b.endTime || '')}
-                          </span>
-                        </td>
-                        <td className="p-3.5 text-brand-cream">{b.durationMinutes} mins</td>
-                        <td className="p-3.5">
-                          <span className="font-bold text-brand-gold">₹{b.totalAmount}</span>
+                          </div>
                           <button
                             onClick={() => handleTogglePayment(b)}
                             className={`text-[9px] font-bold uppercase tracking-wider block mt-0.5 px-1.5 py-0.5 rounded ${
@@ -1714,8 +2494,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                           </button>
                         </td>
                       </tr>
-                    ))
-                  )}
+                    );
+                  })
+                )}
                 </tbody>
               </table>
             </div>
@@ -1743,8 +2524,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     {selectedTab === 'tournaments' && (
       <AdminTournamentsManager
         passcode={passcode}
-        initialTab={adminTab}
-        initialTournamentId={adminTournamentId}
+        initialTab={activeAdminTab || adminTab}
+        initialTournamentId={activeTournamentId || adminTournamentId}
+        highlightRef={activeTargetRef || targetRef}
         onNavigatePublic={(slug) => onNavigate('tournament-detail', { slug })}
       />
     )}
@@ -1777,6 +2559,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     {selectedTab === 'equipment' && (
       <AdminEquipmentManager
         passcode={passcode}
+        equipmentId={equipmentId}
+        inspectionDate={inspectionDate}
         onRefreshData={() => loadDashboard(passcode)}
       />
     )}
@@ -1785,6 +2569,12 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     {selectedTab === 'reservations' && (
       <AdminReservationsManager
         passcode={passcode}
+        initialSubTab={
+          (activeTargetType === 'event' || activeTargetType === 'events' || targetType === 'event' || targetType === 'events')
+            ? 'events'
+            : 'dining'
+        }
+        highlightRef={activeTargetRef || targetRef}
       />
     )}
 
@@ -1802,17 +2592,32 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       />
     )}
 
+    {/* REGULAR CUSTOMERS / RECURRING BOOKINGS MANAGER */}
+    {selectedTab === 'recurring' && (
+      <AdminRecurringCustomers
+        passcode={passcode}
+      />
+    )}
+
     {/* 4. MANUAL BOOKING MODAL */}
         {showManualModal && (
-          <div className="fixed inset-0 z-50 bg-brand-dark/80 backdrop-blur-md flex items-center justify-center p-4">
-            <div className="bg-brand-surface border border-brand-border rounded-3xl p-6 sm:p-8 max-w-lg w-full space-y-5 shadow-2xl relative">
+          <div className="fixed inset-0 z-50 bg-brand-dark/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+            <div className="bg-brand-surface border border-brand-border rounded-3xl p-5 sm:p-8 max-w-lg w-full space-y-4 shadow-2xl relative max-h-[92vh] overflow-y-auto my-auto">
               <div className="flex items-center justify-between pb-3 border-b border-brand-border">
-                <h3 className="font-serif text-xl font-bold text-brand-cream">
-                  Manual Walk-in / Phone Booking
-                </h3>
+                <div>
+                  <h3 className="font-serif text-xl font-bold text-brand-cream">
+                    Manual Walk-in / Phone Booking
+                  </h3>
+                  {returnToStationDetail && (
+                    <p className="text-xs font-mono text-brand-gold mt-0.5">
+                      Scoped to: {returnToStationDetail.station.name} (#{returnToStationDetail.station.id})
+                    </p>
+                  )}
+                </div>
                 <button
-                  onClick={() => setShowManualModal(false)}
-                  className="text-brand-subtle hover:text-brand-cream"
+                  type="button"
+                  onClick={handleCancelManualBooking}
+                  className="text-brand-subtle hover:text-brand-cream cursor-pointer p-1"
                 >
                   ✕
                 </button>
@@ -1863,9 +2668,21 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-3 gap-3">
+                {/* Timing Selectors: Start Time, End Time & Live Calculation (Requirement 2) */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
-                    <label className="text-brand-subtle block mb-1">Date</label>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-brand-subtle">Booking Date *</label>
+                      {manualForm.date && (() => {
+                        const style = getBookingDateStyle(manualForm.date);
+                        return (
+                          <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full border font-bold flex items-center gap-1 ${style.badgeClass}`}>
+                            <span className={`w-1.5 h-1.5 rounded-full ${style.dotColorClass}`} />
+                            <span>{style.label}</span>
+                          </span>
+                        );
+                      })()}
+                    </div>
                     <input
                       type="date"
                       required
@@ -1875,43 +2692,151 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="text-brand-subtle block mb-1">Start Time (24h)</label>
+                    <label className="text-brand-subtle block mb-1">Start Time (24h) *</label>
                     <input
                       type="time"
                       required
                       value={manualForm.startTime}
-                      onChange={(e) => setManualForm({ ...manualForm, startTime: e.target.value })}
+                      onChange={(e) => {
+                        const newStart = e.target.value;
+                        setManualForm((prev) => {
+                          const startM = timeToMins(newStart);
+                          const endM = timeToMins(prev.endTime);
+                          const dur = endM > startM ? endM - startM : (endM < startM ? (24 * 60 - startM) + endM : 0);
+                          return { ...prev, startTime: newStart, durationMinutes: dur > 0 ? dur : prev.durationMinutes };
+                        });
+                      }}
                       className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3 py-2 text-brand-cream font-mono"
                     />
                   </div>
                   <div>
-                    <label className="text-brand-subtle block mb-1">Duration</label>
+                    <label className="text-brand-subtle block mb-1">End Time (24h) *</label>
+                    <input
+                      type="time"
+                      required
+                      value={manualForm.endTime}
+                      onChange={(e) => {
+                        const newEnd = e.target.value;
+                        setManualForm((prev) => {
+                          const startM = timeToMins(prev.startTime);
+                          const endM = timeToMins(newEnd);
+                          const dur = endM > startM ? endM - startM : (endM < startM ? (24 * 60 - startM) + endM : 0);
+                          return { ...prev, endTime: newEnd, durationMinutes: dur > 0 ? dur : prev.durationMinutes };
+                        });
+                      }}
+                      className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3 py-2 text-brand-cream font-mono"
+                    />
+                  </div>
+                </div>
+
+                {/* Live Duration and Price Preview Card + Discount Section */}
+                {(() => {
+                  const preview = getManualDurationAndPrice(
+                    manualForm.resourceId,
+                    manualForm.startTime,
+                    manualForm.endTime,
+                    manualForm.numberOfPeople
+                  );
+                  const selectedRes = resources.find((r) => r.id === manualForm.resourceId);
+                  const isPool = selectedRes?.category === 'pool';
+
+                  return (
+                    <div className="space-y-3">
+                      <div className="p-3.5 rounded-2xl bg-brand-surfaceElevated/70 border border-brand-border flex items-center justify-between gap-3">
+                        <div>
+                          <div className="text-[11px] font-mono text-brand-subtle">
+                            Calculated Duration
+                          </div>
+                          <div className="text-sm font-bold font-mono text-brand-cream flex items-center gap-1.5 mt-0.5">
+                            <Clock className="w-3.5 h-3.5 text-brand-gold" />
+                            <span>{preview.valid ? preview.formattedDuration : 'Invalid Time Range'}</span>
+                            {preview.valid && (
+                              <span className="text-[11px] font-normal text-brand-subtle">
+                                ({preview.duration} mins)
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="text-right">
+                          <div className="text-[11px] font-mono text-brand-subtle">
+                            {isPool ? 'Pool Rate (₹4 / min)' : 'Base Rate'}
+                          </div>
+                          <div className="text-base font-bold font-mono text-brand-gold mt-0.5">
+                            ₹{preview.price}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Admin Custom Discount Section */}
+                      <AdminDiscountSection
+                        originalPrice={preview.price}
+                        discountType={manualDiscountType}
+                        discountValue={manualDiscountValue}
+                        discountReason={manualDiscountReason}
+                        onChange={({ discountType, discountValue, discountReason }) => {
+                          setManualDiscountType(discountType);
+                          setManualDiscountValue(discountValue);
+                          setManualDiscountReason(discountReason);
+                        }}
+                      />
+                    </div>
+                  );
+                })()}
+
+                {/* Payment Status & Method */}
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="text-brand-subtle block mb-1">Payment Status</label>
                     <select
-                      value={manualForm.durationMinutes}
-                      onChange={(e) => setManualForm({ ...manualForm, durationMinutes: Number(e.target.value) })}
+                      value={manualForm.paymentStatus}
+                      onChange={(e) => setManualForm({ ...manualForm, paymentStatus: e.target.value as any })}
                       className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3 py-2 text-brand-cream"
                     >
-                      <option value={30}>30m</option>
-                      <option value={60}>1 hour</option>
-                      <option value={90}>1.5 hrs</option>
-                      <option value={120}>2 hrs</option>
-                      <option value={180}>3 hrs</option>
+                      <option value="unpaid">Unpaid</option>
+                      <option value="pending">Pending</option>
+                      <option value="paid">Paid</option>
                     </select>
                   </div>
+                  <div>
+                    <label className="text-brand-subtle block mb-1">Payment Method</label>
+                    <select
+                      value={manualPaymentMethod}
+                      onChange={(e) => setManualPaymentMethod(e.target.value as any)}
+                      className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3 py-2 text-brand-cream"
+                    >
+                      <option value="cash">Cash at Counter</option>
+                      <option value="upi">UPI / QR Code</option>
+                      <option value="card">Card / POS</option>
+                      <option value="other">Other</option>
+                    </select>
+                  </div>
+                </div>
+
+                {/* Admin Notes */}
+                <div>
+                  <label className="text-brand-subtle block mb-1">Admin Notes (Optional)</label>
+                  <input
+                    type="text"
+                    value={manualForm.notes}
+                    onChange={(e) => setManualForm({ ...manualForm, notes: e.target.value })}
+                    placeholder="Staff notes, walk-in reference, etc."
+                    className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3 py-2 text-brand-cream text-xs"
+                  />
                 </div>
 
                 <div className="pt-2 flex justify-end gap-2">
                   <button
                     type="button"
-                    onClick={() => setShowManualModal(false)}
-                    className="px-4 py-2.5 rounded-xl border border-brand-border text-brand-subtle"
+                    onClick={handleCancelManualBooking}
+                    className="px-4 py-2.5 rounded-xl border border-brand-border text-brand-subtle hover:text-brand-cream cursor-pointer"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
                     disabled={manualSubmitting}
-                    className="px-6 py-2.5 rounded-xl bg-brand-terracotta text-brand-cream font-bold uppercase tracking-wider"
+                    className="px-6 py-2.5 rounded-xl bg-brand-terracotta text-brand-cream font-bold uppercase tracking-wider cursor-pointer disabled:opacity-50"
                   >
                     {manualSubmitting ? 'Creating...' : 'Create Booking'}
                   </button>
@@ -1948,16 +2873,16 @@ export const AdminPage: React.FC<AdminPageProps> = ({
           const renderStationBookingCard = (b: Booking) => {
             const isPlayingNow = b.status === 'active';
             const isActionLoading = stationActionLoadingId === b.id;
-            const isTodayBooking =
-              b.date === new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+            const dateStyle = getBookingDateStyle(b.date);
+            const isTodayBooking = getBookingDateCategory(b.date) === 'today';
 
             return (
               <div
                 key={b.id}
                 className={`p-4 rounded-2xl border transition-all ${
                   isPlayingNow
-                    ? 'bg-amber-950/25 border-amber-600/70 shadow-md'
-                    : 'bg-brand-surfaceElevated border-brand-border/80'
+                    ? 'bg-amber-950/25 border-amber-600/70 shadow-md ring-1 ring-amber-500/30'
+                    : `${dateStyle.cardBorderClass} ${dateStyle.cardBgClass}`
                 }`}
               >
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-brand-border/40">
@@ -1967,6 +2892,12 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                     </span>
                     <span className="font-mono text-xs text-brand-gold font-semibold">
                       #{b.id}
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase ${dateStyle.badgeClass}`}
+                    >
+                      <span className={`w-1.5 h-1.5 rounded-full ${dateStyle.dotColorClass}`} />
+                      <span>{dateStyle.label}</span>
                     </span>
                     {b.guestCode && (
                       <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-brand-gold/15 border border-brand-gold/40 text-brand-gold">
@@ -2006,6 +2937,11 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                     >
                       {b.paymentStatus} (₹{b.totalAmount})
                     </span>
+                    {b.discountAmount && b.discountAmount > 0 && (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-amber-500/15 border border-amber-500/40 text-amber-300">
+                        Discount: -₹{b.discountAmount} ({b.discountType === 'percentage' ? `${b.discountValue}%` : `₹${b.discountValue}`} off{b.discountReason ? ` • ${b.discountReason}` : ''})
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -2099,7 +3035,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
             <div className="fixed inset-0 z-50 overflow-hidden bg-brand-dark/80 backdrop-blur-md flex justify-end animate-fade-in">
               <div
                 className="absolute inset-0 cursor-pointer"
-                onClick={() => setSelectedStationDetail(null)}
+                onClick={handleCloseStationDetails}
                 aria-label="Close station inspector"
               />
 
@@ -2141,7 +3077,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => setSelectedStationDetail(null)}
+                        onClick={handleCloseStationDetails}
                         className="p-2 rounded-xl bg-brand-surfaceElevated border border-brand-border text-brand-subtle hover:text-brand-cream hover:border-brand-gold/50 transition-all cursor-pointer"
                       >
                         <XCircle className="w-5 h-5" />
@@ -2403,6 +3339,11 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                               return (
                                 <div
                                   key={slot.startTime}
+                                  onClick={() => {
+                                    if (isAvailable) {
+                                      handleOpenManualBookingForStationSlot(slot.startTime, slot.endTime);
+                                    }
+                                  }}
                                   className={`p-2 rounded-xl border text-center transition-all ${
                                     isPlaying
                                       ? 'bg-amber-950/40 border-amber-500 text-amber-300 font-bold shadow-sm'
@@ -2410,12 +3351,24 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                                       ? 'bg-red-950/30 border-red-800 text-red-300'
                                       : isBooked
                                       ? 'bg-brand-dark/90 border-brand-gold/40 text-brand-gold font-medium'
-                                      : 'bg-emerald-950/30 border-emerald-700/60 text-emerald-300 hover:border-emerald-500'
+                                      : 'bg-emerald-950/30 border-emerald-700/60 text-emerald-300 hover:border-emerald-400 hover:bg-emerald-900/40 cursor-pointer hover:scale-105 shadow-sm hover:shadow-emerald-950/50 group'
                                   }`}
+                                  title={isAvailable ? `Click to quickly book ${slot.startTime} slot` : (slot.reason || slot.status)}
                                 >
                                   <div className="font-mono text-xs font-semibold">{formatTime12(slot.startTime)}</div>
                                   <div className="text-[9px] font-mono uppercase tracking-wider opacity-80 mt-0.5">
-                                    {isPlaying ? 'In Use' : isUnavailable ? 'Blocked' : isBooked ? 'Booked' : 'Free'}
+                                    {isPlaying ? (
+                                      'In Use'
+                                    ) : isUnavailable ? (
+                                      'Blocked'
+                                    ) : isBooked ? (
+                                      'Booked'
+                                    ) : (
+                                      <span className="flex items-center justify-center gap-1 group-hover:text-emerald-200">
+                                        <span>Free</span>
+                                        <span className="font-bold text-[8px] bg-emerald-500/30 px-1 rounded group-hover:bg-emerald-400 group-hover:text-black transition-all">+Book</span>
+                                      </span>
+                                    )}
                                   </div>
                                 </div>
                               );
@@ -2487,21 +3440,14 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                   <div className="flex items-center gap-3">
                     <button
                       type="button"
-                      onClick={() => {
-                        setManualForm((prev) => ({
-                          ...prev,
-                          resourceId: selectedStationDetail.station.id,
-                          date: stationDetailDate,
-                        }));
-                        setShowManualModal(true);
-                      }}
+                      onClick={handleOpenManualBookingFromStation}
                       className="px-4 py-2 rounded-xl bg-brand-gold/15 border border-brand-gold/50 text-brand-gold hover:bg-brand-gold hover:text-brand-dark font-mono text-xs font-bold transition-all cursor-pointer"
                     >
                       + Add Manual Booking
                     </button>
                     <button
                       type="button"
-                      onClick={() => setSelectedStationDetail(null)}
+                      onClick={handleCloseStationDetails}
                       className="px-4 py-2 rounded-xl bg-brand-surfaceElevated border border-brand-border text-brand-subtle hover:text-brand-cream font-mono text-xs transition-all cursor-pointer"
                     >
                       Close Inspector
@@ -2587,7 +3533,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                     <label className="text-brand-subtle block mb-1">Equipment / Station *</label>
                     <select
                       value={editForm.resourceId}
-                      onChange={(e) => setEditForm({ ...editForm, resourceId: e.target.value })}
+                      onChange={(e) => handleEditTimeChange('resourceId', e.target.value)}
                       className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3 py-2 text-brand-cream focus:outline-none focus:border-brand-gold"
                     >
                       {resources.map((r) => (
@@ -2598,7 +3544,18 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                     </select>
                   </div>
                   <div>
-                    <label className="text-brand-subtle block mb-1">Booking Date *</label>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-brand-subtle">Booking Date *</label>
+                      {editForm.date && (() => {
+                        const style = getBookingDateStyle(editForm.date);
+                        return (
+                          <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full border font-bold flex items-center gap-1 ${style.badgeClass}`}>
+                            <span className={`w-1.5 h-1.5 rounded-full ${style.dotColorClass}`} />
+                            <span>{style.label}</span>
+                          </span>
+                        );
+                      })()}
+                    </div>
                     <input
                       type="date"
                       required
@@ -2617,7 +3574,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                       type="time"
                       required
                       value={editForm.startTime}
-                      onChange={(e) => setEditForm({ ...editForm, startTime: e.target.value })}
+                      onChange={(e) => handleEditTimeChange('startTime', e.target.value)}
                       className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3 py-2 text-brand-cream font-mono focus:outline-none focus:border-brand-gold"
                     />
                   </div>
@@ -2627,7 +3584,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                       type="time"
                       required
                       value={editForm.endTime}
-                      onChange={(e) => setEditForm({ ...editForm, endTime: e.target.value })}
+                      onChange={(e) => handleEditTimeChange('endTime', e.target.value)}
                       className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3 py-2 text-brand-cream font-mono focus:outline-none focus:border-brand-gold"
                     />
                   </div>
@@ -2638,7 +3595,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                       value={
                         timeToMins(editForm.endTime) > timeToMins(editForm.startTime)
                           ? timeToMins(editForm.endTime) - timeToMins(editForm.startTime)
-                          : editForm.durationMinutes
+                          : (timeToMins(editForm.endTime) < timeToMins(editForm.startTime)
+                              ? (24 * 60 - timeToMins(editForm.startTime)) + timeToMins(editForm.endTime)
+                              : editForm.durationMinutes)
                       }
                       readOnly
                       className="w-full bg-brand-surface border border-brand-border rounded-xl px-3 py-2 text-brand-subtle font-mono"
@@ -2646,29 +3605,68 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                   </div>
                 </div>
 
-                {/* 4. Price & Recalculate helper */}
-                <div className="p-3 rounded-xl bg-brand-surfaceElevated/50 border border-brand-border/70 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <label className="text-brand-subtle font-semibold">Total Price (INR)</label>
-                    <button
-                      type="button"
-                      onClick={handleRecalculateEditPrice}
-                      className="px-2.5 py-1 rounded-lg bg-brand-blue/20 border border-brand-blue/50 text-brand-blue hover:bg-brand-blue hover:text-white text-[11px] font-semibold transition-all cursor-pointer"
-                    >
-                      ⚡ Recalculate from Rules
-                    </button>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-brand-cream font-mono text-sm">₹</span>
-                    <input
-                      type="number"
-                      required
-                      value={editForm.totalAmount}
-                      onChange={(e) => setEditForm({ ...editForm, totalAmount: Number(e.target.value) })}
-                      className="w-full bg-brand-surface border border-brand-border rounded-xl px-3 py-2 text-brand-gold font-mono font-bold text-sm focus:outline-none focus:border-brand-gold"
-                    />
-                  </div>
-                </div>
+                {/* 4. Price & Discount Recalculation */}
+                {(() => {
+                  const res = resources.find((r) => r.id === editForm.resourceId);
+                  const isPool = res?.category === 'pool';
+                  const startM = timeToMins(editForm.startTime);
+                  const endM = timeToMins(editForm.endTime);
+                  const duration = endM > startM ? endM - startM : (endM < startM ? (24 * 60 - startM) + endM : editForm.durationMinutes);
+                  const basePrice = res
+                    ? calculateBookingPrice(res.category, duration, editingBooking?.numberOfPeople || 1, res.ratePerHour)
+                    : (editingBooking?.originalPrice || editForm.totalAmount);
+
+                  return (
+                    <div className="space-y-3">
+                      <div className="p-3 rounded-xl bg-brand-surfaceElevated/50 border border-brand-border/70 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <label className="text-brand-subtle font-semibold">
+                            Base Calculated Price
+                            {isPool && (
+                              <span className="ml-1 text-[10px] text-brand-gold font-mono">(₹4 / min)</span>
+                            )}
+                          </label>
+                          <button
+                            type="button"
+                            onClick={handleRecalculateEditPrice}
+                            className="px-2.5 py-1 rounded-lg bg-brand-blue/20 border border-brand-blue/50 text-brand-blue hover:bg-brand-blue hover:text-white text-[11px] font-semibold transition-all cursor-pointer"
+                          >
+                            ⚡ Recalculate from Rules
+                          </button>
+                        </div>
+                        <div className="flex items-center justify-between font-mono">
+                          <span className="text-brand-subtle text-xs">Standard rate for {duration}m ({editingBooking?.numberOfPeople || 1}P):</span>
+                          <span className="text-brand-cream font-bold text-sm">₹{basePrice}</span>
+                        </div>
+                      </div>
+
+                      {/* Admin Custom Discount Section */}
+                      <AdminDiscountSection
+                        originalPrice={basePrice}
+                        discountType={editDiscountType}
+                        discountValue={editDiscountValue}
+                        discountReason={editDiscountReason}
+                        onChange={({ discountType, discountValue, discountReason, finalPrice }) => {
+                          setEditDiscountType(discountType);
+                          setEditDiscountValue(discountValue);
+                          setEditDiscountReason(discountReason);
+                          setEditForm((prev) => ({ ...prev, totalAmount: finalPrice }));
+                        }}
+                      />
+
+                      {editingBooking && editingBooking.totalAmount !== undefined && editingBooking.totalAmount !== editForm.totalAmount && (
+                        <div className="p-2.5 rounded-xl bg-brand-surface border border-brand-border/50 text-[11px] font-mono flex items-center justify-between">
+                          <span className="text-brand-subtle">
+                            Previous Total: <span className="line-through text-brand-subtle/80">₹{editingBooking.totalAmount}</span>
+                          </span>
+                          <span className={`font-bold ${editForm.totalAmount > (editingBooking.totalAmount || 0) ? 'text-amber-400' : 'text-emerald-400'}`}>
+                            Updated Total: ₹{editForm.totalAmount} ({editForm.totalAmount > (editingBooking.totalAmount || 0) ? '+' : ''}₹{editForm.totalAmount - (editingBooking.totalAmount || 0)})
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* 5. Booking & Payment Status */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -2970,6 +3968,15 @@ export const AdminPage: React.FC<AdminPageProps> = ({
           </div>
         )}
       </div>
+
+      {/* In-App Live Notification Banners & Notification Drawer */}
+      <AdminNotificationBanner onOpenRecord={handleOpenNotificationRecord} />
+      <AdminNotificationPanel
+        isOpen={showNotificationPanel}
+        onClose={() => setShowNotificationPanel(false)}
+        onOpenRecord={handleOpenNotificationRecord}
+        passcode={passcode}
+      />
     </div>
   );
 };

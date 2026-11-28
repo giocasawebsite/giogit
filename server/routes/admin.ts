@@ -13,6 +13,9 @@ import {
   validateAdminRefreshToken,
   invalidateAdminSession,
   invalidateAllAdminSessions,
+  parseCookies,
+  setAdminRefreshCookie,
+  clearAdminRefreshCookie,
   logSecurityEvent,
   getSecurityAuditLogs,
 } from '../middleware/security';
@@ -43,6 +46,10 @@ router.post('/login', adminLoginLimiter.middleware, async (req: Request, res: Re
     adminLoginLimiter.reset(req);
     const sessionVersion = await dbService.getSessionVersion();
     const session = createAdminSession(req, sessionVersion);
+
+    // Set 30-day HttpOnly secure persistent refresh cookie
+    setAdminRefreshCookie(res, session.refreshToken);
+
     return res.json({
       success: true,
       message: 'Admin authentication successful.',
@@ -55,6 +62,68 @@ router.post('/login', adminLoginLimiter.middleware, async (req: Request, res: Re
   } catch (err: any) {
     console.error('Error in admin login:', err);
     return res.status(500).json({ success: false, error: 'Login failed due to an internal error.' });
+  }
+});
+
+// GET /api/admin/session - Check active admin session or auto-refresh for persistent login
+router.get('/session', async (req: Request, res: Response) => {
+  try {
+    const authHeader = req.headers['authorization'];
+    const bearerToken = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+    const token = (
+      bearerToken ||
+      req.headers['x-admin-token'] ||
+      req.headers['x-admin-passcode']
+    ) as string;
+
+    const cookies = parseCookies(req);
+    const refreshToken = (
+      cookies.gio_admin_refresh ||
+      req.headers['x-admin-refresh-token']
+    ) as string;
+
+    const sessionVersion = await dbService.getSessionVersion();
+
+    // 1. Is access token currently valid?
+    if (token && validateAdminSession(token, sessionVersion)) {
+      return res.json({
+        success: true,
+        authenticated: true,
+        active: true,
+        message: 'Active admin session valid.',
+      });
+    }
+
+    // 2. Can we restore/refresh session using persistent 30-day refresh token or cookie?
+    if (refreshToken && validateAdminRefreshToken(refreshToken, sessionVersion)) {
+      // Single-use token rotation
+      invalidateAdminSession(refreshToken, req);
+      const newSession = createAdminSession(req, sessionVersion);
+      setAdminRefreshCookie(res, newSession.refreshToken);
+
+      return res.json({
+        success: true,
+        authenticated: true,
+        refreshed: true,
+        message: 'Admin session automatically restored and refreshed.',
+        data: {
+          token: newSession.token,
+          refreshToken: newSession.refreshToken,
+          expiresAt: newSession.expiresAt,
+        },
+      });
+    }
+
+    // 3. No valid access token and no valid refresh token
+    clearAdminRefreshCookie(res);
+    return res.status(401).json({
+      success: false,
+      authenticated: false,
+      error: 'No active admin session found.',
+    });
+  } catch (err: any) {
+    console.error('Error verifying admin session:', err);
+    return res.status(500).json({ success: false, error: 'Failed to verify session.' });
   }
 });
 
@@ -87,6 +156,8 @@ router.post('/verify', async (req: Request, res: Response) => {
     if (isValid) {
       adminLoginLimiter.reset(req);
       const session = createAdminSession(req, sessionVersion);
+      setAdminRefreshCookie(res, session.refreshToken);
+
       return res.json({
         success: true,
         message: 'Passcode verified.',
@@ -112,10 +183,12 @@ router.post('/refresh', async (req: Request, res: Response) => {
   try {
     const authHeader = req.headers['authorization'];
     const bearerToken = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+    const cookies = parseCookies(req);
     const refreshToken = (
+      cookies.gio_admin_refresh ||
       req.body?.refreshToken ||
-      bearerToken ||
-      req.headers['x-admin-refresh-token']
+      req.headers['x-admin-refresh-token'] ||
+      bearerToken
     ) as string;
 
     if (!refreshToken || typeof refreshToken !== 'string') {
@@ -130,6 +203,7 @@ router.post('/refresh', async (req: Request, res: Response) => {
     const isValid = validateAdminRefreshToken(refreshToken, sessionVersion);
 
     if (!isValid) {
+      clearAdminRefreshCookie(res);
       logSecurityEvent('AUTH_FAILURE', req, 'Invalid, expired, or revoked admin refresh token');
       return res.status(401).json({
         success: false,
@@ -141,8 +215,10 @@ router.post('/refresh', async (req: Request, res: Response) => {
     // Single-use token rotation: Invalidate previous refresh token
     invalidateAdminSession(refreshToken, req);
 
-    // Issue fresh access token and fresh refresh token
+    // Issue fresh access token and fresh 30-day refresh token
     const newSession = createAdminSession(req, sessionVersion);
+    setAdminRefreshCookie(res, newSession.refreshToken);
+
     return res.json({
       success: true,
       message: 'Admin session refreshed successfully.',
@@ -169,7 +245,9 @@ router.post('/logout', (req: Request, res: Response) => {
     req.body?.token
   ) as string;
 
+  const cookies = parseCookies(req);
   const refreshToken = (
+    cookies.gio_admin_refresh ||
     req.headers['x-admin-refresh-token'] ||
     req.body?.refreshToken
   ) as string;
@@ -180,6 +258,8 @@ router.post('/logout', (req: Request, res: Response) => {
   if (refreshToken) {
     invalidateAdminSession(refreshToken, req);
   }
+  clearAdminRefreshCookie(res);
+
   return res.json({ success: true, message: 'Admin logged out successfully.' });
 });
 
@@ -280,6 +360,7 @@ router.post('/change-passcode', async (req: Request, res: Response) => {
 
     // 3. Issue a fresh token for the current device so it stays logged in
     const session = createAdminSession(req, newSessionVersion);
+    setAdminRefreshCookie(res, session.refreshToken);
 
     logSecurityEvent('PASSCODE_CHANGED', req, 'Admin passcode changed — all sessions revoked');
     return res.json({
@@ -410,9 +491,11 @@ router.get('/overview', async (_req: Request, res: Response) => {
 // GET /api/admin/bookings - List all bookings with filters
 router.get('/bookings', async (req: Request, res: Response) => {
   try {
-    const { date, resourceId, category, status, paymentStatus, search } = req.query;
+    const { date, startDate, endDate, resourceId, category, status, paymentStatus, search } = req.query;
     const bookings = await dbService.getBookings({
       date: date as string,
+      startDate: startDate as string,
+      endDate: endDate as string,
       resourceId: resourceId as string,
       category: category as any,
       status: status as any,
@@ -445,25 +528,58 @@ router.post('/bookings', async (req: Request, res: Response) => {
     let endTime: string;
     let durationMinutes: number;
 
-    // Support admin custom end time selection (e.g. 14:15 to 14:45)
+    // Support admin custom end time selection (e.g. 14:15 to 14:45, with midnight crossing)
     if (body.endTime) {
       endMins = timeToMinutes(body.endTime);
-      if (endMins <= startMins) {
-        return res.status(400).json({ success: false, error: 'End time must be strictly after start time.' });
+      let calcDuration = endMins - startMins;
+      if (calcDuration < 0) calcDuration += 1440; // Midnight crossing
+      if (calcDuration === 0) {
+        return res.status(400).json({ success: false, error: 'End time must be different from start time.' });
       }
-      durationMinutes = endMins - startMins;
+      durationMinutes = calcDuration;
       endTime = body.endTime;
     } else {
       durationMinutes = body.durationMinutes || 60;
       endMins = startMins + durationMinutes;
-      endTime = minutesToTime(endMins);
+      endTime = minutesToTime(endMins % 1440);
     }
 
     const numberOfPeople = body.numberOfPeople || 1;
-    const totalAmount =
-      body.totalAmount !== undefined
-        ? body.totalAmount
-        : calculateBookingPrice(resource.category, durationMinutes, numberOfPeople, resource.ratePerHour);
+    // Calculate total price using official rules (exact ₹4/min for pool)
+    const calculatedPrice = calculateBookingPrice(resource.category, durationMinutes, numberOfPeople, resource.ratePerHour);
+
+    // Process custom discount
+    const discountType: 'percentage' | 'fixed' | 'none' =
+      body.discountType === 'percentage' || body.discountType === 'fixed' ? body.discountType : 'none';
+    const discountValue = Number(body.discountValue) > 0 ? Number(body.discountValue) : 0;
+    const discountReason = typeof body.discountReason === 'string' ? body.discountReason.trim() : undefined;
+
+    let discountAmount = 0;
+    if (discountType === 'percentage') {
+      discountAmount = Math.round((calculatedPrice * Math.min(100, Math.max(0, discountValue))) / 100);
+    } else if (discountType === 'fixed') {
+      discountAmount = Math.min(calculatedPrice, Math.max(0, Math.round(discountValue)));
+    }
+
+    const calculatedPayable = Math.max(0, calculatedPrice - discountAmount);
+    let totalAmount = calculatedPayable;
+    if (discountType === 'none' && body.totalAmount !== undefined && Number(body.totalAmount) >= 0) {
+      totalAmount = Number(body.totalAmount);
+    }
+
+    const adminUser = (req as any).adminUser || (req as any).user?.username || 'Admin Staff';
+    const nowIso = new Date().toISOString();
+
+    const discountHistory: any[] = discountAmount > 0 ? [{
+      appliedBy: adminUser,
+      previousTotal: calculatedPrice,
+      newTotal: totalAmount,
+      discountAmount,
+      discountType,
+      discountValue,
+      reason: discountReason,
+      timestamp: nowIso,
+    }] : [];
 
     const booking: Booking = {
       id: generateBookingId(),
@@ -479,11 +595,21 @@ router.post('/bookings', async (req: Request, res: Response) => {
       durationMinutes,
       numberOfPeople,
       totalAmount,
+      originalPrice: calculatedPrice,
+      originalAmount: calculatedPrice,
+      discountType,
+      discountValue: discountAmount > 0 ? discountValue : 0,
+      discountAmount,
+      discountReason: discountAmount > 0 ? discountReason : undefined,
+      discountAppliedBy: discountAmount > 0 ? adminUser : undefined,
+      discountAppliedAt: discountAmount > 0 ? nowIso : undefined,
+      discountHistory,
       status: body.status || 'confirmed',
-      paymentStatus: body.paymentStatus || 'paid',
+      paymentStatus: body.paymentStatus || 'unpaid',
+      paymentMethod: body.paymentMethod || undefined,
       notes: body.notes ? `[Manual Booking] ${body.notes}` : '[Manual Booking by Staff]',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
       source: 'admin',
     };
 
@@ -656,6 +782,9 @@ router.all('/bookings/:id', async (req: Request, res: Response, next) => {
       paymentMethod,
       paymentReference,
       notes,
+      discountType,
+      discountValue,
+      discountReason,
     } = req.body;
 
     const existing = await dbService.getBookingById(req.params.id);
@@ -728,12 +857,17 @@ router.all('/bookings/:id', async (req: Request, res: Response, next) => {
       (date && date !== existing.date) ||
       (resourceId && resourceId !== existing.resourceId);
 
+    const isDurationOrTimingChanged =
+      isTimingChanged ||
+      (durationMinutes !== undefined && Number(durationMinutes) !== existing.durationMinutes);
+
     if (isTimingChanged) {
       const startMins = timeToMinutes(targetStart);
       const endMins = timeToMinutes(targetEnd);
-
-      if (endMins <= startMins) {
-        return res.status(400).json({ success: false, error: 'End time must be strictly after start time.' });
+      let calcDuration = endMins - startMins;
+      if (calcDuration < 0) calcDuration += 1440; // Midnight crossing support
+      if (calcDuration === 0) {
+        return res.status(400).json({ success: false, error: 'End time must be different from start time.' });
       }
 
       // Check conflict against other bookings for that resource & date
@@ -754,16 +888,79 @@ router.all('/bookings/:id', async (req: Request, res: Response, next) => {
 
       updates.startTime = targetStart;
       updates.endTime = targetEnd;
-      const calcDuration = endMins - startMins;
-      updates.durationMinutes = durationMinutes !== undefined ? Number(durationMinutes) : calcDuration;
+      updates.durationMinutes = durationMinutes !== undefined && Number(durationMinutes) > 0 ? Number(durationMinutes) : calcDuration;
       changesSummary.push(`Time: ${targetStart}–${targetEnd} (${updates.durationMinutes}m)`);
     } else if (durationMinutes !== undefined && durationMinutes !== existing.durationMinutes) {
       updates.durationMinutes = Number(durationMinutes);
       changesSummary.push(`Duration: ${existing.durationMinutes}m → ${durationMinutes}m`);
     }
 
-    // 4. Financial & Pricing
-    if (totalAmount !== undefined && Number(totalAmount) !== existing.totalAmount) {
+    // 4. Financial & Pricing & Discount Recalculation
+    const isDiscountModified = discountType !== undefined;
+    const adminUser = (req as any).adminUser || (req as any).user?.username || 'Admin Staff';
+    const nowIso = new Date().toISOString();
+
+    if (isDurationOrTimingChanged || isDiscountModified) {
+      const targetRes = await dbService.getResourceById(targetResourceId);
+      const category = targetRes?.category || existing.category || 'ps5';
+      const ratePerHour = targetRes?.ratePerHour || 150;
+      const numPeople = existing.numberOfPeople || 1;
+      const finalDuration = updates.durationMinutes || existing.durationMinutes || 60;
+      const baseOriginalPrice = calculateBookingPrice(category, finalDuration, numPeople, ratePerHour);
+
+      updates.originalPrice = baseOriginalPrice;
+      updates.originalAmount = baseOriginalPrice;
+
+      // Determine new discount settings
+      let newDiscountType: 'percentage' | 'fixed' | 'none' = existing.discountType || 'none';
+      let newDiscountValue = existing.discountValue || 0;
+      let newDiscountReason = existing.discountReason;
+
+      if (isDiscountModified) {
+        newDiscountType = discountType === 'percentage' || discountType === 'fixed' ? discountType : 'none';
+        newDiscountValue = Number(discountValue) > 0 ? Number(discountValue) : 0;
+        newDiscountReason = typeof discountReason === 'string' ? discountReason.trim() : undefined;
+      }
+
+      let newDiscountAmount = 0;
+      if (newDiscountType === 'percentage') {
+        newDiscountAmount = Math.round((baseOriginalPrice * Math.min(100, Math.max(0, newDiscountValue))) / 100);
+      } else if (newDiscountType === 'fixed') {
+        newDiscountAmount = Math.min(baseOriginalPrice, Math.max(0, Math.round(newDiscountValue)));
+      }
+
+      const newTotalAmount = Math.max(0, baseOriginalPrice - newDiscountAmount);
+
+      updates.discountType = newDiscountType;
+      updates.discountValue = newDiscountAmount > 0 ? newDiscountValue : 0;
+      updates.discountAmount = newDiscountAmount;
+      updates.discountReason = newDiscountAmount > 0 ? newDiscountReason : undefined;
+
+      if (isDiscountModified) {
+        updates.discountAppliedBy = adminUser;
+        updates.discountAppliedAt = nowIso;
+
+        // Record discount history
+        const existingHistory = Array.isArray(existing.discountHistory) ? [...existing.discountHistory] : [];
+        const discountAuditEntry = {
+          appliedBy: adminUser,
+          previousTotal: existing.totalAmount,
+          newTotal: newTotalAmount,
+          discountAmount: newDiscountAmount,
+          discountType: newDiscountType,
+          discountValue: newDiscountValue,
+          reason: newDiscountReason,
+          timestamp: nowIso,
+        };
+        updates.discountHistory = [...existingHistory, discountAuditEntry];
+        changesSummary.push(`Discount: ${newDiscountType === 'none' ? 'Removed' : `${newDiscountType === 'percentage' ? `${newDiscountValue}%` : `₹${newDiscountValue}`} (₹${newDiscountAmount} off)`}`);
+      }
+
+      if (newTotalAmount !== existing.totalAmount) {
+        updates.totalAmount = newTotalAmount;
+        changesSummary.push(`Price recalculated: ₹${existing.totalAmount} → ₹${newTotalAmount}`);
+      }
+    } else if (totalAmount !== undefined && Number(totalAmount) !== existing.totalAmount) {
       updates.totalAmount = Number(totalAmount);
       changesSummary.push(`Price: ₹${existing.totalAmount} → ₹${totalAmount}`);
     }
@@ -1157,6 +1354,9 @@ router.delete('/games/:id', async (req: Request, res: Response) => {
 // GET /api/admin/contact-settings - Fetch current contact settings
 router.get('/contact-settings', async (_req: Request, res: Response) => {
   try {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
     const settings = await dbService.getContactSettings();
     return res.json({
       success: true,
@@ -1210,6 +1410,59 @@ router.put('/contact-settings', async (req: Request, res: Response) => {
   } catch (err: any) {
     console.error('Error updating contact settings in admin route:', err);
     return res.status(500).json({ success: false, error: 'Failed to update contact settings.' });
+  }
+});
+
+// ==========================================
+// NOTIFICATIONS API
+// ==========================================
+
+// GET /api/admin/notifications - Get latest notifications with unread count
+router.get('/notifications', async (req: Request, res: Response) => {
+  try {
+    const limit = req.query.limit ? Math.min(100, Math.max(1, Number(req.query.limit))) : 50;
+    const { notifications, unreadCount } = await dbService.getAdminNotifications(limit);
+    return res.json({
+      success: true,
+      data: {
+        notifications,
+        unreadCount,
+      },
+    });
+  } catch (err: any) {
+    console.error('Error fetching admin notifications:', err);
+    return res.status(500).json({ success: false, error: 'Failed to fetch notifications.' });
+  }
+});
+
+// PATCH /api/admin/notifications/:id/read - Mark notification as read
+router.patch('/notifications/:id/read', async (req: Request, res: Response) => {
+  try {
+    const updated = await dbService.markAdminNotificationRead(req.params.id);
+    const { unreadCount } = await dbService.getAdminNotifications(1);
+    return res.json({ success: true, message: 'Notification marked as read.', data: { isRead: true, unreadCount } });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: 'Failed to update notification.' });
+  }
+});
+
+// POST /api/admin/notifications/mark-all-read - Mark all notifications as read
+router.post('/notifications/mark-all-read', async (req: Request, res: Response) => {
+  try {
+    const count = await dbService.markAllAdminNotificationsRead();
+    return res.json({ success: true, message: `Marked ${count} notifications as read.`, data: { unreadCount: 0 } });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: 'Failed to mark notifications as read.' });
+  }
+});
+
+// POST /api/admin/notifications/clear - Clear all notifications
+router.post('/notifications/clear', async (req: Request, res: Response) => {
+  try {
+    await dbService.clearAdminNotifications();
+    return res.json({ success: true, message: 'All notifications cleared.', data: { unreadCount: 0 } });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: 'Failed to clear notifications.' });
   }
 });
 

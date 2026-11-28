@@ -27,6 +27,8 @@ import menuCustomizationsRouter from './routes/menuCustomizations';
 import galleryRouter from './routes/gallery';
 import heroRouter from './routes/hero';
 import websiteImagesRouter from './routes/websiteImages';
+import adminRecurringRouter from './routes/adminRecurring';
+import { recurringBookingService } from './services/recurringBookingService';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -97,6 +99,7 @@ const corsOptions: cors.CorsOptions = {
     'Authorization',
     'x-admin-passcode',
     'x-admin-token',
+    'x-admin-refresh-token',
     'x-requested-with',
     'Accept',
     'Origin',
@@ -218,6 +221,7 @@ app.use('/api/admin/verify', adminVerifyRouter);
 app.use('/api/admin/push', adminPushRouter);
 app.use('/api/admin/reservations', adminReservationsRouter);
 app.use('/api/admin/players', adminPlayersRouter);
+app.use('/api/admin/recurring-schedules', adminRecurringRouter);
 app.use('/api/admin', adminRouter);
 app.use('/api/admin', adminTournamentsRouter);
 app.use('/api/players', playersRouter);
@@ -274,13 +278,19 @@ const server = app.listen(config.port, '0.0.0.0', () => {
 });
 
 // Initialize database immediately upon startup without blocking port listening
-dbService.init().catch((err) => {
-  console.error('Database Initialization Warning:', err);
-});
+dbService
+  .init()
+  .then(() => {
+    recurringBookingService.startScheduler();
+  })
+  .catch((err) => {
+    console.error('Database Initialization Warning:', err);
+  });
 
 // Graceful termination for Render / Linux deployments
 const shutdown = () => {
   console.log('🛑 Received shutdown signal, closing server gracefully...');
+  recurringBookingService.stopScheduler();
   server.close(async () => {
     console.log('HTTP server closed.');
     await dbService.close();
