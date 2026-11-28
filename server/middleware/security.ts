@@ -598,6 +598,10 @@ export function securityHeaders(req: Request, res: Response, next: NextFunction)
 // 8. HTTPS REDIRECT (Production Gateway / Render)
 // =========================================================================
 export function enforceHttps(req: Request, res: Response, next: NextFunction) {
+  // Never redirect OPTIONS preflights (browsers abort CORS if preflight is redirected)
+  if (req.method === 'OPTIONS') {
+    return next();
+  }
   if (
     process.env.NODE_ENV === 'production' &&
     req.headers['x-forwarded-proto'] &&
@@ -606,4 +610,75 @@ export function enforceHttps(req: Request, res: Response, next: NextFunction) {
     return res.redirect(301, `https://${req.headers.host}${req.url}`);
   }
   next();
+}
+
+// =========================================================================
+// 9. CORS CONFIGURATION & ORIGIN VALIDATION
+// =========================================================================
+export const allowedOrigins = [
+  'https://giocasa.in',
+  'https://www.giocasa.in',
+  'https://giocasa1.netlify.app',
+  ...(config.corsOrigin && config.corsOrigin !== '*'
+    ? config.corsOrigin.split(',').map((o) => o.trim().replace(/\/$/, ''))
+    : []),
+];
+
+export function isOriginAllowed(origin?: string): boolean {
+  if (!origin) return true; // Allow non-browser callers (server-to-server, curl, mobile native)
+  const clean = origin.trim().replace(/\/$/, '');
+
+  // 1. Explicitly configured production origins (e.g. https://giocasa.in, https://www.giocasa.in)
+  if (allowedOrigins.some((o) => o.toLowerCase() === clean.toLowerCase())) {
+    return true;
+  }
+
+  // 2. Apex and any subdomains under giocasa.in
+  if (/^https:\/\/([a-zA-Z0-9-]+\.)*giocasa\.in$/i.test(clean)) {
+    return true;
+  }
+
+  // 3. Netlify production and deploy preview domains
+  if (
+    clean.toLowerCase() === 'https://giocasa1.netlify.app' ||
+    /^https:\/\/[a-z0-9-]+--giocasa1\.netlify\.app$/i.test(clean) ||
+    /^https:\/\/[a-z0-9-]+--giocasa\.netlify\.app$/i.test(clean) ||
+    /^https:\/\/giocasa[a-z0-9-]*\.netlify\.app$/i.test(clean)
+  ) {
+    return true;
+  }
+
+  // 4. Localhost and local IP development
+  if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(clean)) {
+    return true;
+  }
+
+  return false;
+}
+
+export const CORS_ALLOWED_HEADERS = [
+  'Content-Type',
+  'Authorization',
+  'x-admin-passcode',
+  'x-admin-token',
+  'x-admin-refresh-token',
+  'x-requested-with',
+  'Accept',
+  'Origin',
+  'Cache-Control',
+  'Pragma',
+  'Expires',
+  'If-Modified-Since',
+  'If-None-Match',
+  'Range',
+  'X-Custom-Header',
+];
+
+export function applyCorsHeaders(req: Request, res: Response): void {
+  const origin = req.headers.origin;
+  if (origin && isOriginAllowed(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Vary', 'Origin');
+  }
 }

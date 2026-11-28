@@ -39,33 +39,32 @@ class ContactApiClient {
   }
 
   /**
-   * Fetch public contact settings (cached, no auth required).
+   * Fetch public contact settings (no auth required).
+   * Uses unique timestamp query parameter and cache: 'no-store' to ensure live data
+   * without sending non-simple request headers.
    */
   async getSettings(): Promise<ContactSettings> {
-    try {
-      const baseUrl = buildApiUrl('/contact/settings');
-      const url = `${baseUrl}?_t=${Date.now()}`;
-      const res = await fetch(url, {
-        headers: {
-          Accept: 'application/json',
-          'Cache-Control': 'no-cache',
-        },
-        cache: 'no-store',
-      });
+    const baseUrl = buildApiUrl('/contact/settings');
+    const url = `${baseUrl}?_t=${Date.now()}`;
+    const res = await fetch(url, {
+      headers: {
+        Accept: 'application/json',
+      },
+      cache: 'no-store',
+    });
 
-      if (!res.ok) {
-        throw new Error(`Failed to fetch contact settings: ${res.statusText}`);
-      }
-
-      const json = await res.json();
-      if (json.success && json.data) {
-        return { ...DEFAULT_CONTACT_SETTINGS, ...json.data };
-      }
-      return DEFAULT_CONTACT_SETTINGS;
-    } catch (err) {
-      console.warn('Using default contact settings fallback:', err);
-      return DEFAULT_CONTACT_SETTINGS;
+    if (!res.ok) {
+      const errText = await res.text().catch(() => res.statusText);
+      console.error(`[ContactApi Error] GET /contact/settings returned HTTP ${res.status}: ${errText}`);
+      throw new Error(`Failed to fetch contact settings (HTTP ${res.status}): ${errText}`);
     }
+
+    const json = await res.json();
+    if (!json.success || !json.data) {
+      console.error('[ContactApi Error] Invalid response format from contact settings API:', json);
+      throw new Error(json.error || 'Invalid response from contact settings API.');
+    }
+    return { ...DEFAULT_CONTACT_SETTINGS, ...json.data };
   }
 
   /**
@@ -75,15 +74,19 @@ class ContactApiClient {
     const baseUrl = buildApiUrl('/admin/contact-settings');
     const url = `${baseUrl}?_t=${Date.now()}`;
     const res = await fetch(url, {
-      headers: {
-        ...this.getHeaders(passcode),
-        'Cache-Control': 'no-cache',
-      },
+      headers: this.getHeaders(passcode),
       cache: 'no-store',
     });
 
+    if (!res.ok) {
+      const errText = await res.text().catch(() => res.statusText);
+      console.error(`[ContactApi Error] GET /admin/contact-settings returned HTTP ${res.status}: ${errText}`);
+      throw new Error(`Failed to fetch admin contact settings (HTTP ${res.status}): ${errText}`);
+    }
+
     const json = await res.json();
-    if (!res.ok || !json.success) {
+    if (!json.success || !json.data) {
+      console.error('[ContactApi Error] Invalid response format from admin contact settings API:', json);
       throw new Error(json.error || 'Failed to fetch admin contact settings.');
     }
     return { ...DEFAULT_CONTACT_SETTINGS, ...json.data };

@@ -18,6 +18,7 @@ import {
   clearAdminRefreshCookie,
   logSecurityEvent,
   getSecurityAuditLogs,
+  applyCorsHeaders,
 } from '../middleware/security';
 
 const router = Router();
@@ -279,6 +280,7 @@ export const requireAdminAuth = async (req: Request, res: Response, next: NextFu
 
     if (!credential) {
       logSecurityEvent('AUTH_FAILURE', req, 'Missing admin credentials');
+      applyCorsHeaders(req, res);
       return res.status(401).json({ success: false, error: 'Unauthorized: Admin authentication required.' });
     }
 
@@ -293,6 +295,7 @@ export const requireAdminAuth = async (req: Request, res: Response, next: NextFu
       // Session token is invalid or expired — do NOT record as brute-force attempt.
       // The token was legitimately issued; it may be expired or from another device.
       logSecurityEvent('AUTH_FAILURE', req, 'Expired or invalidated session token');
+      applyCorsHeaders(req, res);
       return res.status(401).json({
         success: false,
         error: 'Unauthorized: Session expired. Please log in again.',
@@ -310,6 +313,7 @@ export const requireAdminAuth = async (req: Request, res: Response, next: NextFu
     // 3. Neither — record as a brute-force failure
     adminLoginLimiter.recordFailure(req);
     logSecurityEvent('AUTH_FAILURE', req, 'Invalid admin passcode');
+    applyCorsHeaders(req, res);
     return res.status(401).json({
       success: false,
       error: 'Unauthorized: Invalid Admin Passcode.',
@@ -317,6 +321,7 @@ export const requireAdminAuth = async (req: Request, res: Response, next: NextFu
     });
   } catch (err: any) {
     console.error('Error in requireAdminAuth middleware:', err?.message || err);
+    applyCorsHeaders(req, res);
     return res.status(500).json({ success: false, error: 'Internal authentication error.' });
   }
 };

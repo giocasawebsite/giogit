@@ -38,13 +38,9 @@ const app = express();
 // Trust reverse proxy (Render, Cloudflare, AWS)
 app.set('trust proxy', 1);
 
-// 1. Enforce HTTPS in production
-app.use(enforceHttps);
-
-// 2. Strict Security Headers (CSP, X-Frame-Options, X-Content-Type-Options, etc.)
-app.use(securityHeaders);
-
-// 3. Restrictive CORS configuration
+// =========================================================================
+// CORS CONFIGURATION (Registered FIRST before routes and security middleware)
+// =========================================================================
 export const allowedOrigins = [
   'https://giocasa.in',
   'https://www.giocasa.in',
@@ -86,31 +82,66 @@ export function isOriginAllowed(origin?: string): boolean {
   return false;
 }
 
-const corsOptions: cors.CorsOptions = {
-  origin: (origin, callback) => {
-    if (isOriginAllowed(origin)) {
-      return callback(null, true);
-    }
-    return callback(new Error(`CORS Not Allowed: Origin ${origin} is not permitted.`));
-  },
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-  allowedHeaders: [
-    'Content-Type',
-    'Authorization',
-    'x-admin-passcode',
-    'x-admin-token',
-    'x-admin-refresh-token',
-    'x-requested-with',
-    'Accept',
-    'Origin',
-  ],
-  exposedHeaders: ['Content-Range', 'X-Content-Range', 'ETag'],
-  credentials: true,
-  optionsSuccessStatus: 200,
-  maxAge: 86400, // 24 hours preflight cache
+export const CORS_ALLOWED_HEADERS = [
+  'Content-Type',
+  'Authorization',
+  'x-admin-passcode',
+  'x-admin-token',
+  'x-admin-refresh-token',
+  'x-requested-with',
+  'Accept',
+  'Origin',
+  'Cache-Control',
+  'Pragma',
+  'Expires',
+  'If-Modified-Since',
+  'If-None-Match',
+  'Range',
+  'X-Custom-Header',
+];
+
+export function applyCorsHeaders(req: express.Request, res: express.Response): void {
+  const origin = req.headers.origin;
+  if (origin && isOriginAllowed(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Vary', 'Origin');
+  }
+}
+
+export const corsOptionsDelegate: cors.CorsOptionsDelegate<express.Request> = (req, callback) => {
+  const origin = req.headers.origin;
+  const isAllowed = isOriginAllowed(origin);
+
+  // Dynamically accommodate any headers requested in preflight access-control-request-headers
+  const requestedHeaders = req.headers['access-control-request-headers'];
+  let allowedHeaders = CORS_ALLOWED_HEADERS;
+  if (requestedHeaders && typeof requestedHeaders === 'string') {
+    const parsed = requestedHeaders.split(',').map((h) => h.trim()).filter(Boolean);
+    allowedHeaders = Array.from(new Set([...CORS_ALLOWED_HEADERS, ...parsed]));
+  }
+
+  const options: cors.CorsOptions = {
+    origin: isAllowed ? origin : false,
+    credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS', 'HEAD'],
+    allowedHeaders,
+    exposedHeaders: ['Content-Range', 'X-Content-Range', 'ETag', 'Cache-Control', 'Pragma'],
+    optionsSuccessStatus: 200,
+    maxAge: 86400, // 24 hours preflight cache
+  };
+
+  callback(null, options);
 };
 
-app.use(cors(corsOptions));
+// 1. CORS Middleware (Must run BEFORE all routes and any security or authentication middleware)
+app.use(cors(corsOptionsDelegate));
+
+// 2. Enforce HTTPS in production (bypassing preflight OPTIONS)
+app.use(enforceHttps);
+
+// 3. Strict Security Headers (CSP, X-Frame-Options, X-Content-Type-Options, etc.)
+app.use(securityHeaders);
 
 // Dedicated body size limit for authenticated admin image uploads (up to 10MB)
 app.use('/api/admin/uploads', express.json({ limit: '10mb' }));
@@ -226,9 +257,10 @@ app.use('/api/admin', adminRouter);
 app.use('/api/admin', adminTournamentsRouter);
 app.use('/api/players', playersRouter);
 
-// 404 handler for unknown API routes
+// 404 handler for unknown API routes (guarantees CORS headers on 404 responses)
 app.use((req, res, next) => {
   if (req.path.startsWith('/api')) {
+    applyCorsHeaders(req, res);
     return res.status(404).json({ success: false, error: `API route ${req.originalUrl} not found.` });
   }
   next();
@@ -247,14 +279,9 @@ if (fs.existsSync(distPath)) {
   });
 }
 
-// Global error handler (protects against stack trace & internal error leakage)
+// Global error handler (guarantees CORS headers on 500 error responses & protects against stack trace leakage)
 app.use((err: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
-  const origin = req.headers.origin as string | undefined;
-  if (origin && isOriginAllowed(origin)) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Access-Control-Allow-Credentials', 'true');
-    res.setHeader('Vary', 'Origin');
-  }
+  applyCorsHeaders(req, res);
 
   if (err.message && err.message.startsWith('CORS Not Allowed')) {
     return res.status(403).json({ success: false, error: 'Forbidden: Request origin is not permitted.' });
