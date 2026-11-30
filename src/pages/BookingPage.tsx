@@ -4,7 +4,14 @@ import { bookingApi, GamingResource, TimeSlot } from '../services/bookingApi';
 import { useOrderCart } from '../context/OrderCartContext';
 import { useContactSettings } from '../context/ContactSettingsContext';
 import { businessConfig } from '../data/businessConfig';
-import { calculateBookingPrice, getPricingDescription } from '../utils/pricing';
+import {
+  calculateBookingPrice,
+  getPricingDescription,
+  evaluateHappyHours,
+  DEFAULT_HAPPY_HOURS_SETTINGS,
+  HappyHoursSettings,
+  getKolkataDayOfWeek,
+} from '../utils/pricing';
 import { motion, AnimatePresence } from 'framer-motion';
 import confetti from 'canvas-confetti';
 import { PlayerIdLookup, VerifiedPlayerData } from '../components/common/PlayerIdLookup';
@@ -215,6 +222,17 @@ export const BookingPage: React.FC<BookingPageProps> = ({ onNavigate, initialRes
   const todayStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
   const [selectedDate, setSelectedDate] = useState<string>(todayStr);
   const [durationMinutes, setDurationMinutes] = useState<number>(60);
+  const [happyHoursSettings, setHappyHoursSettings] = useState<HappyHoursSettings>(DEFAULT_HAPPY_HOURS_SETTINGS);
+
+  // Fetch Happy Hours settings on mount
+  useEffect(() => {
+    bookingApi
+      .getHappyHoursSettings()
+      .then((settings) => {
+        if (settings) setHappyHoursSettings(settings);
+      })
+      .catch(() => {});
+  }, []);
 
   // Availability state
   const [slots, setSlots] = useState<TimeSlot[]>([]);
@@ -269,13 +287,19 @@ export const BookingPage: React.FC<BookingPageProps> = ({ onNavigate, initialRes
       try {
         const data = await bookingApi.getResources();
         setResources(data);
-        if (initialResourceId) {
-          const match = data.find((r) => r.id === initialResourceId && !r.isMaintenance);
-          if (match) setSelectedResource(match);
-        } else if (data.length > 0) {
-          const firstActive = data.find((r) => !r.isMaintenance) || data[0];
-          setSelectedResource(firstActive);
-        }
+        setSelectedResource((prev) => {
+          // If the customer already selected a station, preserve that exact station ID
+          if (prev) {
+            const existingMatch = data.find((r) => r.id === prev.id && !r.isMaintenance);
+            if (existingMatch) return existingMatch;
+          }
+          if (initialResourceId) {
+            const match = data.find((r) => r.id === initialResourceId && !r.isMaintenance);
+            if (match) return match;
+          }
+          const firstActive = data.find((r) => !r.isMaintenance) || data[0] || null;
+          return firstActive;
+        });
       } catch (err: any) {
         console.error('Failed to load resources:', err);
       }
@@ -322,14 +346,38 @@ export const BookingPage: React.FC<BookingPageProps> = ({ onNavigate, initialRes
     };
   }, [selectedResource?.id, selectedDate, durationMinutes]);
 
-  // Calculate dynamic price
+  // Happy Hours Evaluation for current selection
+  const isWeekday = useMemo(() => {
+    const day = getKolkataDayOfWeek(selectedDate);
+    return happyHoursSettings.eligibleDays.includes(day);
+  }, [selectedDate, happyHoursSettings]);
+
+  const happyHoursEvaluation = useMemo(() => {
+    if (!selectedResource || selectedResource.category !== 'pool') return null;
+    return evaluateHappyHours(
+      selectedResource.category,
+      durationMinutes,
+      selectedDate,
+      selectedSlot?.startTime,
+      selectedSlot?.endTime,
+      happyHoursSettings
+    );
+  }, [selectedResource, durationMinutes, selectedDate, selectedSlot, happyHoursSettings]);
+
+  // Calculate dynamic price (evaluates Happy Hours for pool when eligible)
   const calculateTotal = (): number => {
     if (!selectedResource) return 0;
     return calculateBookingPrice(
       selectedResource.category,
       durationMinutes,
       numberOfPeople,
-      selectedResource.ratePerHour
+      selectedResource.ratePerHour,
+      {
+        date: selectedDate,
+        startTime: selectedSlot?.startTime,
+        endTime: selectedSlot?.endTime,
+        happyHoursSettings,
+      }
     );
   };
 
@@ -664,6 +712,41 @@ export const BookingPage: React.FC<BookingPageProps> = ({ onNavigate, initialRes
                     </div>
                   </div>
 
+                  {/* Happy Hours Promotional Banner */}
+                  {happyHoursSettings.enabled && (
+                    <div className="p-4 sm:p-5 rounded-2xl bg-gradient-to-r from-amber-950/40 via-brand-surfaceElevated to-brand-surfaceElevated border border-amber-500/40 shadow-xl flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+                      <div className="flex items-start sm:items-center gap-3">
+                        <div className="w-10 h-10 rounded-xl bg-amber-500/20 text-amber-400 border border-amber-500/40 flex items-center justify-center shrink-0 mt-0.5 sm:mt-0">
+                          <Sparkles className="w-5 h-5 text-amber-400" />
+                        </div>
+                        <div>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-xs font-mono uppercase tracking-wider text-amber-400 font-bold">
+                              Special Offer • 8-Ball Slate Pool
+                            </span>
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-mono font-bold border border-emerald-500/30">
+                              Mon – Fri • 11:00 AM – 3:00 PM
+                            </span>
+                          </div>
+                          <p className="text-white font-medium text-xs sm:text-sm mt-1">
+                            Happy Hours: 30m for <strong className="text-emerald-400">₹99</strong> (Save ₹21) • 60m for <strong className="text-emerald-400">₹179</strong> (Save ₹61) • 90m for <strong className="text-emerald-400">₹249</strong> • 120m for <strong className="text-emerald-400">₹329</strong>
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedCategory('pool');
+                          const poolRes = resources.find((r) => r.category === 'pool' && !r.isMaintenance);
+                          if (poolRes) handleSelectResource(poolRes);
+                        }}
+                        className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-stone-950 text-xs font-mono font-bold uppercase tracking-wider transition-all shadow-md shrink-0 self-stretch sm:self-auto text-center"
+                      >
+                        Book Happy Hours Pool →
+                      </button>
+                    </div>
+                  )}
+
                   {/* Station Cards Grid */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-6">
                     {filteredResources.map((res) => {
@@ -808,6 +891,29 @@ export const BookingPage: React.FC<BookingPageProps> = ({ onNavigate, initialRes
                     </span>
                   </div>
 
+                  {/* Pool Happy Hours Banner in Step 2 */}
+                  {selectedResource?.category === 'pool' && happyHoursSettings.enabled && (
+                    <div className="p-3.5 rounded-2xl bg-amber-950/30 border border-amber-500/40 text-xs flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2">
+                        <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
+                        <span className="text-white">
+                          {isWeekday ? (
+                            <>
+                              <strong className="text-amber-400">Happy Hours Active (11 AM – 3 PM):</strong> 30m=₹99 • 60m=₹179 • 90m=₹249 • 120m=₹329
+                            </>
+                          ) : (
+                            <>
+                              <strong className="text-brand-cream">Standard Rates Applied:</strong> Happy Hours offer is valid Monday–Friday (11 AM – 3 PM).
+                            </>
+                          )}
+                        </span>
+                      </div>
+                      <span className="text-[11px] font-mono font-bold text-amber-300 border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 rounded-full shrink-0">
+                        {isWeekday ? 'Mon–Fri Promo' : '₹4/min'}
+                      </span>
+                    </div>
+                  )}
+
                   {/* 1. Date Selection */}
                   <div className="space-y-2.5">
                     <div className="flex items-center justify-between">
@@ -882,17 +988,29 @@ export const BookingPage: React.FC<BookingPageProps> = ({ onNavigate, initialRes
 
                     {/* Quick Selection Buttons */}
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3">
-                      {[
-                        { mins: 60, label: '1 Hour', badge: 'Popular' },
-                        { mins: 120, label: '2 Hours', badge: 'Standard' },
-                        { mins: 180, label: '3 Hours', badge: 'Extended' },
-                        { mins: 240, label: '4 Hours', badge: 'Marathon' },
-                      ]
+                      {(selectedResource?.category === 'pool'
+                        ? [
+                            { mins: 30, label: '30 Mins', badge: isWeekday ? 'Promo' : undefined },
+                            { mins: 60, label: '1 Hour', badge: isWeekday ? 'Promo' : 'Popular' },
+                            { mins: 90, label: '1.5 Hours', badge: isWeekday ? 'Promo' : undefined },
+                            { mins: 120, label: '2 Hours', badge: isWeekday ? 'Promo' : 'Standard' },
+                          ]
+                        : [
+                            { mins: 60, label: '1 Hour', badge: 'Popular' },
+                            { mins: 120, label: '2 Hours', badge: 'Standard' },
+                            { mins: 180, label: '3 Hours', badge: 'Extended' },
+                            { mins: 240, label: '4 Hours', badge: 'Marathon' },
+                          ]
+                      )
                         .filter(opt => !selectedResource || opt.mins <= (selectedResource.maxDurationMinutes || 360))
                         .map((opt) => {
                           const isSelected = durationMinutes === opt.mins;
                           const cost = selectedResource
-                            ? calculateBookingPrice(selectedResource.category, opt.mins, numberOfPeople, selectedResource.ratePerHour)
+                            ? calculateBookingPrice(selectedResource.category, opt.mins, numberOfPeople, selectedResource.ratePerHour, {
+                                date: selectedDate,
+                                startTime: selectedSlot?.startTime || (isWeekday && selectedResource.category === 'pool' ? '12:00' : undefined),
+                                happyHoursSettings,
+                              })
                             : 0;
 
                           return (
@@ -909,8 +1027,17 @@ export const BookingPage: React.FC<BookingPageProps> = ({ onNavigate, initialRes
                                   : 'bg-brand-surfaceElevated/50 border-brand-border text-brand-muted hover:text-white hover:bg-brand-surfaceElevated'
                               }`}
                             >
-                              <div className="font-serif text-sm sm:text-base font-bold text-white">
-                                {opt.label}
+                              <div className="font-serif text-sm sm:text-base font-bold text-white flex items-center justify-center gap-1.5">
+                                <span>{opt.label}</span>
+                                {opt.badge && (
+                                  <span className={`text-[9px] font-mono px-1.5 py-0.2 rounded font-bold uppercase ${
+                                    opt.badge === 'Promo'
+                                      ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                                      : 'bg-brand-blue/20 text-brand-blue border border-brand-blue/30'
+                                  }`}>
+                                    {opt.badge}
+                                  </span>
+                                )}
                               </div>
                               <div className="text-xs font-mono font-bold text-brand-pink mt-1">
                                 ₹{cost}
@@ -1061,16 +1188,32 @@ export const BookingPage: React.FC<BookingPageProps> = ({ onNavigate, initialRes
 
                   {/* Selected Slot Callout Pill */}
                   {selectedSlot && (
-                    <div className="p-3.5 rounded-2xl bg-brand-surfaceElevated border border-brand-blue/60 flex items-center justify-between text-xs animate-fade-in shadow-md">
+                    <div className="p-3.5 rounded-2xl bg-brand-surfaceElevated border border-brand-blue/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs animate-fade-in shadow-md">
                       <div className="flex items-center gap-2">
                         <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
                         <span className="text-white font-medium">
                           Selected Slot: <strong className="text-brand-blue">{formatTime12(selectedSlot.startTime)} – {formatTime12(selectedSlot.endTime)}</strong> ({durationMinutes} mins)
                         </span>
                       </div>
-                      <span className="font-mono font-bold text-brand-pink text-sm">
-                        ₹{calculateTotal()}
-                      </span>
+                      <div className="flex items-center gap-2 self-end sm:self-auto">
+                        {happyHoursEvaluation?.discountApplied ? (
+                          <>
+                            <span className="line-through text-brand-muted text-xs font-mono">
+                              ₹{happyHoursEvaluation.regularPrice}
+                            </span>
+                            <span className="font-mono font-bold text-emerald-400 text-sm">
+                              ₹{happyHoursEvaluation.finalPrice}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-mono font-bold border border-amber-500/30">
+                              Save ₹{happyHoursEvaluation.discountAmount}
+                            </span>
+                          </>
+                        ) : (
+                          <span className="font-mono font-bold text-brand-pink text-sm">
+                            ₹{calculateTotal()}
+                          </span>
+                        )}
+                      </div>
                     </div>
                   )}
 
@@ -1268,11 +1411,30 @@ export const BookingPage: React.FC<BookingPageProps> = ({ onNavigate, initialRes
                       <div className="p-3.5 rounded-xl bg-brand-surfaceElevated border border-brand-border/60 flex items-center justify-between">
                         <div>
                           <span className="text-[10px] font-mono uppercase text-brand-muted block">Total Amount</span>
-                          <span className="text-[10px] text-emerald-400">✓ Zero deposit required</span>
+                          {happyHoursEvaluation?.discountApplied ? (
+                            <span className="text-[10px] text-amber-300 font-mono font-bold flex items-center gap-1">
+                              🎉 Happy Hours Applied (-₹{happyHoursEvaluation.discountAmount})
+                            </span>
+                          ) : (
+                            <span className="text-[10px] text-emerald-400">✓ Zero deposit required</span>
+                          )}
                         </div>
-                        <span className="font-serif text-2xl font-bold text-brand-pink">
-                          ₹{calculateTotal()}
-                        </span>
+                        <div className="text-right">
+                          {happyHoursEvaluation?.discountApplied ? (
+                            <div className="flex items-center gap-2">
+                              <span className="text-xs line-through text-brand-muted font-mono">
+                                ₹{happyHoursEvaluation.regularPrice}
+                              </span>
+                              <span className="font-serif text-2xl font-bold text-emerald-400">
+                                ₹{happyHoursEvaluation.finalPrice}
+                              </span>
+                            </div>
+                          ) : (
+                            <span className="font-serif text-2xl font-bold text-brand-pink">
+                              ₹{calculateTotal()}
+                            </span>
+                          )}
+                        </div>
                       </div>
 
                       {/* Big Submit Button */}

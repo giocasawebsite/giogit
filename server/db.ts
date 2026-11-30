@@ -51,7 +51,7 @@ import {
 import { cloudinaryService } from './services/cloudinary';
 import { normalizeWhatsAppNumber, formatReadablePhone, DEFAULT_WHATSAPP_NUMBER, DEFAULT_DISPLAY_PHONE } from './utils/phone';
 import { timeToMinutes, minutesToTime, doIntervalsOverlap, getNowInKolkata, addDaysToDate, getDayOfWeekFromDate, isDateInRange, generateBookingId } from './utils/timezone';
-import { calculateBookingPrice } from './utils/pricing';
+import { calculateBookingPrice, HappyHoursSettings, DEFAULT_HAPPY_HOURS_SETTINGS, evaluateHappyHours } from './utils/pricing';
 import { INITIAL_TOURNAMENTS, INITIAL_TOURNAMENT_RESULTS, INITIAL_HALL_OF_FAME } from './initialTournaments';
 import { INITIAL_HERO_SLIDES } from './initialHeroSlides';
 import { INITIAL_WEBSITE_IMAGES } from './initialWebsiteImages';
@@ -669,6 +669,7 @@ class DatabaseService {
   private settingsFilePath = path.join(DATA_DIR, 'settings.json');
   private cachedAdminPasscode: string | null = null;
   private cachedContactSettings: ContactSettings | null = null;
+  private cachedHappyHoursSettings: HappyHoursSettings | null = null;
 
   async init(): Promise<void> {
     this.isInitializing = true;
@@ -2894,6 +2895,121 @@ class DatabaseService {
     }
 
     return { ...merged };
+  }
+
+  // ======================== HAPPY HOURS SETTINGS ========================
+
+  resetHappyHoursSettingsCache(): void {
+    this.cachedHappyHoursSettings = null;
+  }
+
+  async getHappyHoursSettings(): Promise<HappyHoursSettings> {
+    if (this.cachedHappyHoursSettings) {
+      return { ...this.cachedHappyHoursSettings };
+    }
+
+    if (this.isMongoConnected && this.db) {
+      try {
+        const doc = await this.db.collection('settings').findOne({ key: 'happy_hours_settings' });
+        if (doc && doc.value) {
+          this.cachedHappyHoursSettings = {
+            ...DEFAULT_HAPPY_HOURS_SETTINGS,
+            ...doc.value,
+          };
+          return { ...this.cachedHappyHoursSettings };
+        }
+      } catch (err) {
+        console.error('Error fetching happy hours settings from Mongo:', err);
+      }
+    }
+
+    try {
+      if (fs.existsSync(this.settingsFilePath)) {
+        const raw = fs.readFileSync(this.settingsFilePath, 'utf-8');
+        const data = JSON.parse(raw);
+        if (data.happy_hours_settings) {
+          this.cachedHappyHoursSettings = {
+            ...DEFAULT_HAPPY_HOURS_SETTINGS,
+            ...data.happy_hours_settings,
+          };
+          return { ...this.cachedHappyHoursSettings };
+        }
+      }
+    } catch (err) {
+      console.error('Error reading happy hours settings from file:', err);
+    }
+
+    this.cachedHappyHoursSettings = { ...DEFAULT_HAPPY_HOURS_SETTINGS };
+    return { ...this.cachedHappyHoursSettings };
+  }
+
+  async updateHappyHoursSettings(updates: Partial<HappyHoursSettings>, updatedBy?: string): Promise<HappyHoursSettings> {
+    const current = await this.getHappyHoursSettings();
+    const cleanUpdates: Partial<HappyHoursSettings> = {};
+
+    if (typeof updates.enabled === 'boolean') {
+      cleanUpdates.enabled = updates.enabled;
+    }
+    if (Array.isArray(updates.eligibleDays) && updates.eligibleDays.length > 0) {
+      cleanUpdates.eligibleDays = updates.eligibleDays.map(Number).filter((d) => d >= 0 && d <= 6);
+    }
+    if (typeof updates.startTime === 'string' && updates.startTime.trim()) {
+      cleanUpdates.startTime = updates.startTime.trim();
+    }
+    if (typeof updates.endTime === 'string' && updates.endTime.trim()) {
+      cleanUpdates.endTime = updates.endTime.trim();
+    }
+    if (Array.isArray(updates.pricingTiers) && updates.pricingTiers.length > 0) {
+      cleanUpdates.pricingTiers = updates.pricingTiers
+        .map((t) => ({
+          durationMinutes: Number(t.durationMinutes),
+          regularPrice: Number(t.regularPrice),
+          happyHoursPrice: Number(t.happyHoursPrice),
+        }))
+        .filter((t) => t.durationMinutes > 0 && t.happyHoursPrice > 0);
+    }
+
+    const merged: HappyHoursSettings = {
+      ...current,
+      ...cleanUpdates,
+      updatedAt: new Date().toISOString(),
+      updatedBy: updatedBy || 'Admin Staff',
+    };
+
+    if (this.isMongoConnected && this.db) {
+      try {
+        await this.db.collection('settings').updateOne(
+          { key: 'happy_hours_settings' },
+          {
+            $set: {
+              key: 'happy_hours_settings',
+              value: merged,
+              updatedAt: merged.updatedAt,
+            },
+          },
+          { upsert: true }
+        );
+      } catch (err) {
+        console.error('Error updating happy hours settings in Mongo:', err);
+      }
+    }
+
+    try {
+      let data: any = {};
+      if (fs.existsSync(this.settingsFilePath)) {
+        try {
+          data = JSON.parse(fs.readFileSync(this.settingsFilePath, 'utf-8'));
+        } catch {}
+      }
+      data.happy_hours_settings = merged;
+      data.updatedAt = merged.updatedAt;
+      fs.writeFileSync(this.settingsFilePath, JSON.stringify(data, null, 2), 'utf-8');
+    } catch (err) {
+      console.error('Error saving happy hours settings to file:', err);
+    }
+
+    this.cachedHappyHoursSettings = { ...merged };
+    return { ...this.cachedHappyHoursSettings };
   }
 
   // =========================================================================

@@ -5,7 +5,7 @@ import { pushNotificationService } from '../services/pushNotification';
 import { getNowInKolkata, timeToMinutes, generateBookingId, minutesToTime, getOperatingHours } from '../utils/timezone';
 import { Booking, BookingStatus, PaymentStatus } from '../types';
 import { isValidPhoneNumber } from '../utils/phone';
-import { calculateBookingPrice } from '../utils/pricing';
+import { calculateBookingPrice, evaluateHappyHours } from '../utils/pricing';
 import {
   adminLoginLimiter,
   createAdminSession,
@@ -550,14 +550,39 @@ router.post('/bookings', async (req: Request, res: Response) => {
     }
 
     const numberOfPeople = body.numberOfPeople || 1;
-    // Calculate total price using official rules (exact ₹4/min for pool)
-    const calculatedPrice = calculateBookingPrice(resource.category, durationMinutes, numberOfPeople, resource.ratePerHour);
+    // Calculate total price using official rules (exact ₹4/min for pool, Happy Hours eligible when applicable)
+    const happyHoursSettings = await dbService.getHappyHoursSettings();
+    let calculatedPrice = calculateBookingPrice(resource.category, durationMinutes, numberOfPeople, resource.ratePerHour);
+    let autoHappyHourDiscount = 0;
+    let autoHappyHourReason: string | undefined = undefined;
 
-    // Process custom discount
-    const discountType: 'percentage' | 'fixed' | 'none' =
+    if (resource.category === 'pool') {
+      const hhEval = evaluateHappyHours(
+        'pool',
+        durationMinutes,
+        body.date,
+        body.startTime,
+        endTime,
+        happyHoursSettings
+      );
+      calculatedPrice = hhEval.regularPrice;
+      if (hhEval.discountApplied) {
+        autoHappyHourDiscount = hhEval.discountAmount;
+        autoHappyHourReason = hhEval.reason || 'Happy Hours Promotional Offer';
+      }
+    }
+
+    // Process custom discount (admin explicit override takes priority; otherwise Happy Hours applies when eligible)
+    let discountType: 'percentage' | 'fixed' | 'none' =
       body.discountType === 'percentage' || body.discountType === 'fixed' ? body.discountType : 'none';
-    const discountValue = Number(body.discountValue) > 0 ? Number(body.discountValue) : 0;
-    const discountReason = typeof body.discountReason === 'string' ? body.discountReason.trim() : undefined;
+    let discountValue = Number(body.discountValue) > 0 ? Number(body.discountValue) : 0;
+    let discountReason = typeof body.discountReason === 'string' ? body.discountReason.trim() : undefined;
+
+    if (discountType === 'none' && autoHappyHourDiscount > 0) {
+      discountType = 'fixed';
+      discountValue = autoHappyHourDiscount;
+      discountReason = autoHappyHourReason;
+    }
 
     let discountAmount = 0;
     if (discountType === 'percentage') {
@@ -911,7 +936,30 @@ router.all('/bookings/:id', async (req: Request, res: Response, next) => {
       const ratePerHour = targetRes?.ratePerHour || 150;
       const numPeople = existing.numberOfPeople || 1;
       const finalDuration = updates.durationMinutes || existing.durationMinutes || 60;
-      const baseOriginalPrice = calculateBookingPrice(category, finalDuration, numPeople, ratePerHour);
+      const finalDate = updates.date || existing.date;
+      const finalStartTime = updates.startTime || existing.startTime;
+      const finalEndTime = updates.endTime || existing.endTime;
+
+      const happyHoursSettings = await dbService.getHappyHoursSettings();
+      let baseOriginalPrice = calculateBookingPrice(category, finalDuration, numPeople, ratePerHour);
+      let autoHappyHourDiscount = 0;
+      let autoHappyHourReason: string | undefined = undefined;
+
+      if (category === 'pool') {
+        const hhEval = evaluateHappyHours(
+          'pool',
+          finalDuration,
+          finalDate,
+          finalStartTime,
+          finalEndTime,
+          happyHoursSettings
+        );
+        baseOriginalPrice = hhEval.regularPrice;
+        if (hhEval.discountApplied) {
+          autoHappyHourDiscount = hhEval.discountAmount;
+          autoHappyHourReason = hhEval.reason || 'Happy Hours Promotional Offer';
+        }
+      }
 
       updates.originalPrice = baseOriginalPrice;
       updates.originalAmount = baseOriginalPrice;
@@ -925,6 +973,14 @@ router.all('/bookings/:id', async (req: Request, res: Response, next) => {
         newDiscountType = discountType === 'percentage' || discountType === 'fixed' ? discountType : 'none';
         newDiscountValue = Number(discountValue) > 0 ? Number(discountValue) : 0;
         newDiscountReason = typeof discountReason === 'string' ? discountReason.trim() : undefined;
+      } else if (newDiscountType === 'none' && autoHappyHourDiscount > 0) {
+        newDiscountType = 'fixed';
+        newDiscountValue = autoHappyHourDiscount;
+        newDiscountReason = autoHappyHourReason;
+      } else if (existing.discountReason?.includes('Happy Hours') && autoHappyHourDiscount === 0) {
+        newDiscountType = 'none';
+        newDiscountValue = 0;
+        newDiscountReason = undefined;
       }
 
       let newDiscountAmount = 0;
@@ -1415,6 +1471,69 @@ router.put('/contact-settings', async (req: Request, res: Response) => {
   } catch (err: any) {
     console.error('Error updating contact settings in admin route:', err);
     return res.status(500).json({ success: false, error: 'Failed to update contact settings.' });
+  }
+});
+
+// ==========================================
+// HAPPY HOURS MANAGEMENT API
+// ==========================================
+
+// GET /api/admin/happy-hours - Fetch Happy Hours settings
+router.get('/happy-hours', async (_req: Request, res: Response) => {
+  try {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    const settings = await dbService.getHappyHoursSettings();
+    return res.json({
+      success: true,
+      data: settings,
+    });
+  } catch (err: any) {
+    console.error('Error fetching happy hours settings in admin route:', err);
+    return res.status(500).json({ success: false, error: 'Failed to fetch Happy Hours settings.' });
+  }
+});
+
+// PUT /api/admin/happy-hours - Update Happy Hours settings with MongoDB persistence
+router.put('/happy-hours', async (req: Request, res: Response) => {
+  try {
+    const updates = req.body || {};
+    const adminUser = (req as any).adminUser || (req as any).user?.username || 'Admin Staff';
+
+    if (updates.startTime && !/^([01]\d|2[0-3]):[0-5]\d$/.test(updates.startTime)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid start time format. Use HH:mm in 24-hour format (e.g. 11:00).',
+      });
+    }
+
+    if (updates.endTime && !/^([01]\d|2[0-3]):[0-5]\d$/.test(updates.endTime)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid end time format. Use HH:mm in 24-hour format (e.g. 15:00).',
+      });
+    }
+
+    if (Array.isArray(updates.pricingTiers)) {
+      for (const tier of updates.pricingTiers) {
+        if (!tier.durationMinutes || tier.durationMinutes <= 0 || !tier.happyHoursPrice || tier.happyHoursPrice <= 0) {
+          return res.status(400).json({
+            success: false,
+            error: 'All pricing tiers must have positive duration and price values.',
+          });
+        }
+      }
+    }
+
+    const updated = await dbService.updateHappyHoursSettings(updates, adminUser);
+
+    return res.json({
+      success: true,
+      message: 'Happy Hours promotion settings updated successfully.',
+      data: updated,
+    });
+  } catch (err: any) {
+    console.error('Error updating happy hours settings in admin route:', err);
+    return res.status(500).json({ success: false, error: 'Failed to update Happy Hours settings.' });
   }
 });
 

@@ -1,6 +1,8 @@
 import { GamingResource, SlotStatus, TimeSlot, Booking } from '../types';
 import { adminAuthService } from './adminAuthService';
+import { HappyHoursSettings, DEFAULT_HAPPY_HOURS_SETTINGS } from '../utils/pricing';
 export type { GamingResource, SlotStatus, TimeSlot, Booking };
+export type { HappyHoursSettings };
 
 export interface AvailabilityData {
   resourceId: string;
@@ -399,5 +401,37 @@ export const bookingApi = {
     });
     const json = await res.json();
     if (!json.success) throw new Error(json.error || 'Failed to clear notifications');
+  },
+
+  // Happy Hours API
+  async getHappyHoursSettings(): Promise<HappyHoursSettings> {
+    try {
+      const res = await fetch(`${API_BASE}/happy-hours`);
+      const json = await res.json();
+      if (json.success && json.data) return json.data;
+    } catch {
+      // fallback
+    }
+    return DEFAULT_HAPPY_HOURS_SETTINGS;
+  },
+
+  async getAdminHappyHoursSettings(passcode: string): Promise<HappyHoursSettings> {
+    const res = await this._authFetch(`${API_BASE}/admin/happy-hours`, passcode);
+    const json = await res.json();
+    if (!json.success) throw new Error(json.error || 'Failed to load Happy Hours settings');
+    return json.data;
+  },
+
+  async updateAdminHappyHoursSettings(passcode: string, settings: Partial<HappyHoursSettings>): Promise<HappyHoursSettings> {
+    const res = await this._authFetch(`${API_BASE}/admin/happy-hours`, passcode, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(settings),
+    });
+    const json = await res.json();
+    if (!json.success) throw new Error(json.error || 'Failed to update Happy Hours settings');
+    return json.data;
   },
 };

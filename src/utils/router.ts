@@ -5,10 +5,14 @@ export interface ParsedRoute {
   params: RouteParams;
 }
 
-export function parseCurrentRoute(): ParsedRoute {
+export function parseCurrentRoute(customUrl?: string): ParsedRoute {
   // Check hash first (#/tournaments/...) then fallback to pathname (/tournaments/...)
-  let raw = window.location.hash ? window.location.hash.replace(/^#/, '') : window.location.pathname;
+  let raw = customUrl;
+  if (!raw && typeof window !== 'undefined') {
+    raw = window.location.hash ? window.location.hash.replace(/^#/, '') : window.location.pathname;
+  }
   if (!raw || raw === '/') raw = '/home';
+  if (raw.startsWith('#')) raw = raw.slice(1);
 
   // Extract query string if any
   let queryString = '';
@@ -16,7 +20,7 @@ export function parseCurrentRoute(): ParsedRoute {
   if (qIdx !== -1) {
     queryString = raw.slice(qIdx + 1);
     raw = raw.slice(0, qIdx);
-  } else if (window.location.search) {
+  } else if (!customUrl && typeof window !== 'undefined' && window.location.search) {
     queryString = window.location.search.replace(/^\?/, '');
   }
 
@@ -82,7 +86,17 @@ export function parseCurrentRoute(): ParsedRoute {
       return { page: 'admin', params: { adminTab: queryAdminTab || 'overview', bookingId, ref, type, equipmentId, stationId, resourceId, date } };
     }
 
-    if (segments[1] === 'tournaments') {
+    const sub = segments[1];
+
+    if (sub === 'overview' || sub === 'stations') {
+      return { page: 'admin', params: { adminTab: 'stations', bookingId, ref, type, equipmentId, stationId, resourceId, date } };
+    }
+
+    if (sub === 'verify') {
+      return { page: 'admin', params: { adminTab: 'verify' } };
+    }
+
+    if (sub === 'tournaments') {
       if (segments.length === 2) {
         return { page: 'admin', params: { adminTab: 'tournaments', ref } };
       }
@@ -104,7 +118,7 @@ export function parseCurrentRoute(): ParsedRoute {
       return { page: 'admin', params: { adminTab: 'tournaments', adminTournamentId: id, ref } };
     }
 
-    if (segments[1] === 'players') {
+    if (sub === 'players') {
       if (segments.length === 2) {
         return { page: 'admin', params: { adminTab: 'players', adminSubTab: 'directory' } };
       }
@@ -114,29 +128,55 @@ export function parseCurrentRoute(): ParsedRoute {
       if (segments[2] === 'loyalty') {
         return { page: 'admin', params: { adminTab: 'players', adminSubTab: 'loyalty' } };
       }
+      if (segments[2] === 'referrals') {
+        return { page: 'admin', params: { adminTab: 'players', adminSubTab: 'referrals' } };
+      }
+      if (segments[2] === 'reminders') {
+        return { page: 'admin', params: { adminTab: 'players', adminSubTab: 'reminders' } };
+      }
       const playerId = segments[2];
       return { page: 'admin', params: { adminTab: 'players', adminSubTab: 'profile', adminPlayerId: playerId } };
     }
 
-    if (segments[1] === 'hall-of-fame') {
+    if (sub === 'hall-of-fame') {
       return { page: 'admin', params: { adminTab: 'hall-of-fame' } };
     }
 
-    if (segments[1] === 'games' || segments[1] === 'gaming-wall') {
+    if (sub === 'games' || sub === 'gaming-wall') {
       return { page: 'admin', params: { adminTab: 'games' } };
     }
 
-    if (segments[1] === 'contact' || segments[1] === 'settings' || segments[1] === 'contact-settings') {
+    if (sub === 'contact' || sub === 'settings' || sub === 'contact-settings') {
       return { page: 'admin', params: { adminTab: 'contact' } };
     }
 
-    if (segments[1] === 'equipment') {
+    if (sub === 'equipment') {
       const segId = segments[2];
       return { page: 'admin', params: { adminTab: 'equipment', equipmentId: segId || equipmentId, stationId: segId || stationId, resourceId: segId || resourceId, date } };
     }
 
-    if (segments[1] === 'reservations') {
+    if (sub === 'reservations') {
       return { page: 'admin', params: { adminTab: 'reservations', ref, type } };
+    }
+
+    if (sub === 'media' || sub === 'gallery') {
+      return { page: 'admin', params: { adminTab: 'media' } };
+    }
+
+    if (sub === 'menu-images' || sub === 'menu' || sub === 'menu-dishes') {
+      return { page: 'admin', params: { adminTab: 'menu-images' } };
+    }
+
+    if (sub === 'hero' || sub === 'hero-carousel') {
+      return { page: 'admin', params: { adminTab: 'hero' } };
+    }
+
+    if (sub === 'recurring' || sub === 'regular-customers') {
+      return { page: 'admin', params: { adminTab: 'recurring' } };
+    }
+
+    if (sub === 'happy-hours' || sub === 'happyhour' || sub === 'discounts') {
+      return { page: 'admin', params: { adminTab: 'happy-hours' } };
     }
 
     return { page: 'admin', params: { adminTab: queryAdminTab || 'overview', bookingId, ref, type, equipmentId, stationId, resourceId, date } };
@@ -180,6 +220,10 @@ export function buildRoutePath(page: PageRoute, params?: RouteParams): string {
       if (params?.bookingId) q.set('bookingId', params.bookingId);
       if (params?.ref) q.set('ref', params.ref);
       if (params?.type) q.set('type', params.type);
+      if (params?.stationId) q.set('stationId', params.stationId);
+      if (params?.equipmentId) q.set('equipmentId', params.equipmentId);
+      if (params?.resourceId) q.set('resourceId', params.resourceId);
+      if (params?.date) q.set('date', params.date);
       const qStr = q.toString() ? `?${q.toString()}` : '';
 
       if (params?.adminTab === 'players') {
@@ -191,6 +235,12 @@ export function buildRoutePath(page: PageRoute, params?: RouteParams): string {
         }
         if (params.adminSubTab === 'loyalty') {
           return `/admin/players/loyalty${qStr}`;
+        }
+        if (params.adminSubTab === 'referrals') {
+          return `/admin/players/referrals${qStr}`;
+        }
+        if (params.adminSubTab === 'reminders') {
+          return `/admin/players/reminders${qStr}`;
         }
         return `/admin/players${qStr}`;
       }
@@ -208,8 +258,18 @@ export function buildRoutePath(page: PageRoute, params?: RouteParams): string {
       if (params?.adminTab === 'games') return `/admin/games${qStr}`;
       if (params?.adminTab === 'hall-of-fame') return `/admin/hall-of-fame${qStr}`;
       if (params?.adminTab === 'contact') return `/admin/contact${qStr}`;
-      if (params?.adminTab === 'equipment') return `/admin/equipment${qStr}`;
+      if (params?.adminTab === 'equipment') {
+        const seg = params?.equipmentId ? `/${encodeURIComponent(params.equipmentId)}` : '';
+        return `/admin/equipment${seg}${qStr}`;
+      }
       if (params?.adminTab === 'reservations') return `/admin/reservations${qStr}`;
+      if (params?.adminTab === 'verify') return `/admin/verify${qStr}`;
+      if (params?.adminTab === 'media') return `/admin/media${qStr}`;
+      if (params?.adminTab === 'menu-images') return `/admin/menu-images${qStr}`;
+      if (params?.adminTab === 'hero') return `/admin/hero${qStr}`;
+      if (params?.adminTab === 'recurring' || params?.adminTab === 'regular-customers') return `/admin/recurring${qStr}`;
+      if (params?.adminTab === 'happy-hours') return `/admin/happy-hours${qStr}`;
+      if (params?.adminTab === 'stations') return `/admin/stations${qStr}`;
       return `/admin${qStr}`;
     }
     default:

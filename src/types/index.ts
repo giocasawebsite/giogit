@@ -24,7 +24,7 @@ export interface RouteParams {
   equipmentId?: string;
   stationId?: string;
   date?: string;
-  adminTab?: 'overview' | 'verify' | 'games' | 'tournaments' | 'tournament-new' | 'tournament-edit' | 'tournament-registrations' | 'tournament-results' | 'hall-of-fame' | 'players' | 'contact' | 'equipment' | 'reservations' | 'media' | 'hero' | 'recurring' | 'regular-customers';
+  adminTab?: 'overview' | 'stations' | 'verify' | 'games' | 'tournaments' | 'tournament-new' | 'tournament-edit' | 'tournament-registrations' | 'tournament-results' | 'hall-of-fame' | 'players' | 'contact' | 'equipment' | 'reservations' | 'media' | 'menu-images' | 'hero' | 'recurring' | 'regular-customers' | 'happy-hours';
   adminSubTab?: 'directory' | 'profile' | 'segments' | 'loyalty' | 'referrals' | 'reminders';
   adminTournamentId?: string;
   adminPlayerId?: string;

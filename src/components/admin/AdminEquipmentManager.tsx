@@ -168,18 +168,36 @@ export const AdminEquipmentManager: React.FC<AdminEquipmentManagerProps> = ({
   };
 
   // Restore inspected station context on mount or URL change
+  const lastAppliedEquipmentIdRef = React.useRef<string | null>(null);
+
   useEffect(() => {
     if (equipmentId && resources.length > 0) {
       const targetId = equipmentId.trim().toLowerCase();
-      const matched = resources.find((r) => r.id.toLowerCase() === targetId);
-      if (matched && (!selectedStationForAvailability || selectedStationForAvailability.id !== matched.id)) {
-        setSelectedStationForAvailability(matched);
-        const targetDate = inspectionDate || inspectorDate;
-        setInspectorDate(targetDate);
-        loadStationAvailability(matched.id, targetDate);
+      // Only trigger auto-open if the prop is different from the last applied ID
+      if (lastAppliedEquipmentIdRef.current !== targetId) {
+        lastAppliedEquipmentIdRef.current = targetId;
+        const matched = resources.find((r) => r.id.toLowerCase() === targetId);
+        if (matched) {
+          setSelectedStationForAvailability(matched);
+          const targetDate = inspectionDate || inspectorDate;
+          setInspectorDate(targetDate);
+          loadStationAvailability(matched.id, targetDate);
+        }
+      }
+    } else if (!equipmentId) {
+      lastAppliedEquipmentIdRef.current = null;
+    }
+  }, [equipmentId, inspectionDate]);
+
+  // Keep inspected station live data synced when resources are refreshed
+  useEffect(() => {
+    if (selectedStationForAvailability && resources.length > 0) {
+      const refreshed = resources.find((r) => r.id === selectedStationForAvailability.id);
+      if (refreshed && refreshed !== selectedStationForAvailability) {
+        setSelectedStationForAvailability(refreshed);
       }
     }
-  }, [equipmentId, inspectionDate, resources]);
+  }, [resources]);
 
   // Time format helper (12-hour AM/PM)
   const formatTime12 = (time24?: string): string => {
@@ -238,6 +256,7 @@ export const AdminEquipmentManager: React.FC<AdminEquipmentManagerProps> = ({
   };
 
   const handleOpenAvailabilityInspector = (station: GamingResource) => {
+    lastAppliedEquipmentIdRef.current = station.id.toLowerCase();
     setSelectedStationForAvailability(station);
     loadStationAvailability(station.id, inspectorDate);
     if (typeof window !== 'undefined') {
@@ -250,6 +269,7 @@ export const AdminEquipmentManager: React.FC<AdminEquipmentManagerProps> = ({
   };
 
   const handleCloseAvailabilityInspector = () => {
+    lastAppliedEquipmentIdRef.current = null;
     setSelectedStationForAvailability(null);
     setShowManualModal(false);
     if (typeof window !== 'undefined') {
@@ -1041,7 +1061,11 @@ export const AdminEquipmentManager: React.FC<AdminEquipmentManagerProps> = ({
                   <div
                     key={catSummary.category}
                     onClick={() => {
-                      if (representativeStation) handleOpenAvailabilityInspector(representativeStation);
+                      if (catSummary.totalMachines === 1 && representativeStation) {
+                        handleOpenAvailabilityInspector(representativeStation);
+                      } else {
+                        setCategoryFilter(catSummary.category);
+                      }
                     }}
                     className="p-5 rounded-2xl bg-brand-surface border border-brand-border/70 hover:border-brand-blue/60 transition-all flex flex-col justify-between space-y-4 shadow-lg group cursor-pointer hover:shadow-brand-blue/10 relative"
                     title="Click to view live availability & slot schedule"

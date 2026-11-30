@@ -13,11 +13,12 @@ import { AdminMediaManager } from '../components/admin/AdminMediaManager';
 import { AdminGamesManager } from '../components/admin/AdminGamesManager';
 import { AdminHeroCarouselManager } from '../components/admin/AdminHeroCarouselManager';
 import { AdminRecurringCustomers } from '../components/admin/AdminRecurringCustomers';
+import { AdminHappyHoursManager } from '../components/admin/AdminHappyHoursManager';
 import { adminNotificationService, AdminInAppNotification } from '../services/adminNotificationService';
 import { AdminNotificationBanner } from '../components/admin/AdminNotificationBanner';
 import { AdminNotificationPanel } from '../components/admin/AdminNotificationPanel';
 import { AdminDiscountSection } from '../components/admin/AdminDiscountSection';
-import { getPricingDescription, calculateBookingPrice } from '../utils/pricing';
+import { getPricingDescription, calculateBookingPrice, evaluateHappyHours } from '../utils/pricing';
 import { getBookingDateStyle, getBookingDateCategory, getKolkataDates } from '../utils/bookingDateCategory';
 import { useAdminLiveSync } from '../hooks/useAdminLiveSync';
 import { canInstallPwa, triggerPwaInstall, isStandaloneApp, subscribeToPwaState } from '../utils/pwaInstall';
@@ -98,8 +99,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const [isCheckingAuth, setIsCheckingAuth] = useState<boolean>(true);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  // Tab Navigation: 'stations' | 'verify' | 'games' | 'tournaments' | 'hall-of-fame' | 'players' | 'contact' | 'equipment' | 'reservations' | 'media' | 'hero' | 'recurring'
-  const [selectedTab, setSelectedTab] = useState<'stations' | 'verify' | 'games' | 'tournaments' | 'hall-of-fame' | 'players' | 'contact' | 'equipment' | 'reservations' | 'media' | 'hero' | 'recurring'>(() => {
+  // Tab Navigation: 'stations' | 'verify' | 'games' | 'tournaments' | 'hall-of-fame' | 'players' | 'contact' | 'equipment' | 'reservations' | 'media' | 'menu-images' | 'hero' | 'recurring' | 'happy-hours'
+  const [selectedTab, setSelectedTab] = useState<'stations' | 'verify' | 'games' | 'tournaments' | 'hall-of-fame' | 'players' | 'contact' | 'equipment' | 'reservations' | 'media' | 'menu-images' | 'hero' | 'recurring' | 'happy-hours'>(() => {
     if (adminTab === 'verify') return 'verify';
     if (adminTab === 'games' || adminTab === 'gaming-wall') return 'games';
     if (adminTab === 'reservations') return 'reservations';
@@ -107,8 +108,10 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     if (adminTab === 'players') return 'players';
     if (adminTab === 'hall-of-fame') return 'hall-of-fame';
     if (adminTab === 'media' || adminTab === 'gallery') return 'media';
+    if (adminTab === 'menu-images' || adminTab === 'menu' || adminTab === 'menu-dishes') return 'menu-images';
     if (adminTab === 'hero' || adminTab === 'hero-carousel') return 'hero';
     if (adminTab === 'recurring' || adminTab === 'regular-customers') return 'recurring';
+    if (adminTab === 'happy-hours' || adminTab === 'happyhour' || adminTab === 'discounts') return 'happy-hours';
     if (adminTab?.startsWith('tournament')) return 'tournaments';
     if (adminTab === 'contact' || adminTab === 'settings') return 'contact';
     return 'stations';
@@ -129,15 +132,19 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       setSelectedTab('hall-of-fame');
     } else if (adminTab === 'media' || adminTab === 'gallery') {
       setSelectedTab('media');
+    } else if (adminTab === 'menu-images' || adminTab === 'menu' || adminTab === 'menu-dishes') {
+      setSelectedTab('menu-images');
     } else if (adminTab === 'hero' || adminTab === 'hero-carousel') {
       setSelectedTab('hero');
     } else if (adminTab === 'recurring' || adminTab === 'regular-customers') {
       setSelectedTab('recurring');
+    } else if (adminTab === 'happy-hours' || adminTab === 'happyhour' || adminTab === 'discounts') {
+      setSelectedTab('happy-hours');
     } else if (adminTab?.startsWith('tournament')) {
       setSelectedTab('tournaments');
     } else if (adminTab === 'contact' || adminTab === 'settings') {
       setSelectedTab('contact');
-    } else if (adminTab === 'overview' || !adminTab) {
+    } else if (adminTab === 'stations' || adminTab === 'overview' || !adminTab) {
       setSelectedTab('stations');
     }
   }, [adminTab]);
@@ -210,19 +217,37 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     return counts;
   }, [bookings]);
 
-  // Helper: Live duration and price calculation for manual booking (Pool = ₹4/min)
-  const getManualDurationAndPrice = (resId: string, startTime: string, endTime: string, people: number = 1) => {
+  // Helper: Live duration and price calculation for manual booking (Pool = ₹4/min, Happy Hours eligible when applicable)
+  const getManualDurationAndPrice = (resId: string, startTime: string, endTime: string, people: number = 1, date?: string) => {
     const res = resources.find(r => r.id === resId);
-    if (!startTime || !endTime) return { duration: 0, price: 0, formattedDuration: '0m', valid: false };
+    if (!startTime || !endTime) return { duration: 0, price: 0, regularPrice: 0, discountAmount: 0, isHappyHour: false, formattedDuration: '0m', valid: false };
     const startM = timeToMins(startTime);
     const endM = timeToMins(endTime);
     const duration = endM > startM ? endM - startM : (endM < startM ? (24 * 60 - startM) + endM : 0);
-    if (duration <= 0) return { duration: 0, price: 0, formattedDuration: '0m', valid: false };
-    const price = res ? calculateBookingPrice(res.category, duration, people, res.ratePerHour) : 0;
+    if (duration <= 0) return { duration: 0, price: 0, regularPrice: 0, discountAmount: 0, isHappyHour: false, formattedDuration: '0m', valid: false };
+    
+    let price = 0;
+    let regularPrice = 0;
+    let discountAmount = 0;
+    let isHappyHour = false;
+    let happyHourReason = '';
+
+    if (res?.category === 'pool' && date) {
+      const hhEval = evaluateHappyHours(res.category, duration, date, startTime, endTime);
+      price = hhEval.finalPrice;
+      regularPrice = hhEval.regularPrice;
+      discountAmount = hhEval.discountAmount;
+      isHappyHour = hhEval.isHappyHourBooking && hhEval.discountApplied;
+      happyHourReason = hhEval.reason || '';
+    } else {
+      price = res ? calculateBookingPrice(res.category, duration, people, res.ratePerHour) : 0;
+      regularPrice = price;
+    }
+
     const hours = Math.floor(duration / 60);
     const mins = duration % 60;
     const formattedDuration = hours > 0 ? `${hours}h ${mins > 0 ? `${mins}m` : ''}`.trim() : `${mins}m`;
-    return { duration, price, formattedDuration, valid: true };
+    return { duration, price, regularPrice, discountAmount, isHappyHour, happyHourReason, formattedDuration, valid: true };
   };
 
   // Manual Booking Modal
@@ -270,8 +295,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const [editSubmitting, setEditSubmitting] = useState<boolean>(false);
   const [editError, setEditError] = useState<string | null>(null);
 
-  // Helper: Automatic live price and duration recalculation when editing bookings (Pool = ₹4/min)
-  const handleEditTimeChange = (field: 'startTime' | 'endTime' | 'resourceId', value: string) => {
+  // Helper: Automatic live price and duration recalculation when editing bookings (Pool = ₹4/min, Happy Hours eligible when applicable)
+  const handleEditTimeChange = (field: 'startTime' | 'endTime' | 'resourceId' | 'date', value: string) => {
     setEditForm(prev => {
       const updated = { ...prev, [field]: value };
       const res = resources.find(r => r.id === (field === 'resourceId' ? value : updated.resourceId));
@@ -282,7 +307,14 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         duration = endM > startM ? endM - startM : (endM < startM ? (24 * 60 - startM) + endM : 0);
       }
       if (duration > 0 && res) {
-        const basePrice = calculateBookingPrice(res.category, duration, editingBooking?.numberOfPeople || 1, res.ratePerHour);
+        let basePrice = 0;
+        if (res.category === 'pool' && updated.date) {
+          const hhEval = evaluateHappyHours(res.category, duration, updated.date, updated.startTime, updated.endTime);
+          basePrice = hhEval.finalPrice;
+        } else {
+          basePrice = calculateBookingPrice(res.category, duration, editingBooking?.numberOfPeople || 1, res.ratePerHour);
+        }
+
         let discountAmount = 0;
         if (editDiscountType === 'percentage') {
           discountAmount = Math.round((basePrice * Math.min(100, Math.max(0, editDiscountValue))) / 100);
@@ -383,8 +415,11 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   }, [passcode]);
 
   // Open Station Inspector Drawer
+  const restoredStationIdRef = React.useRef<string | null>(null);
+
   const handleOpenStationDetails = (station: AdminOverviewData['liveStations'][0], resource?: GamingResource, customDate?: string) => {
     const todayKolkata = customDate || new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    restoredStationIdRef.current = station.id.toLowerCase();
     setSelectedStationDetail({ station, resource });
     setStationDrawerTab('availability');
     setStationDetailDate(todayKolkata);
@@ -399,6 +434,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   };
 
   const handleCloseStationDetails = () => {
+    restoredStationIdRef.current = null;
     setSelectedStationDetail(null);
     setReturnToStationDetail(null);
     if (typeof window !== 'undefined') {
@@ -531,21 +567,34 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     const targetId = stationId || (selectedTab === 'stations' ? equipmentId : undefined);
     if (targetId && overview?.liveStations && selectedTab === 'stations') {
       const normalizedTarget = targetId.trim().toLowerCase();
-      const matched = overview.liveStations.find((s) => s.id.toLowerCase() === normalizedTarget);
-      if (matched && (!selectedStationDetail || selectedStationDetail.station.id.toLowerCase() !== normalizedTarget)) {
-        const matchedRes = resources.find((r) => r.id.toLowerCase() === normalizedTarget);
-        handleOpenStationDetails(matched, matchedRes, inspectionDate);
+      if (restoredStationIdRef.current !== normalizedTarget) {
+        restoredStationIdRef.current = normalizedTarget;
+        const matched = overview.liveStations.find((s) => s.id.toLowerCase() === normalizedTarget);
+        if (matched) {
+          const matchedRes = resources.find((r) => r.id.toLowerCase() === normalizedTarget);
+          handleOpenStationDetails(matched, matchedRes, inspectionDate);
+        }
       }
+    } else if (!targetId) {
+      restoredStationIdRef.current = null;
     }
-  }, [stationId, equipmentId, overview, resources, selectedTab, inspectionDate]);
+  }, [stationId, equipmentId, selectedTab, inspectionDate]);
 
   // Fast Switch between Stations in Drawer
   const handleSwitchStationDetail = (targetStationId: string) => {
+    restoredStationIdRef.current = targetStationId.toLowerCase();
     const targetStation = overview?.liveStations.find((s) => s.id === targetStationId);
     if (!targetStation) return;
     const matched = resources.find((r) => r.id === targetStation.id);
     setSelectedStationDetail({ station: targetStation, resource: matched });
     loadStationDetailData(targetStation.id, stationDetailDateRef.current, true);
+    if (typeof window !== 'undefined') {
+      window.history.replaceState(
+        null,
+        '',
+        `#/admin?adminTab=stations&stationId=${encodeURIComponent(targetStationId)}&date=${encodeURIComponent(stationDetailDateRef.current)}`
+      );
+    }
   };
 
   // Start Play Session inside Station Drawer
@@ -876,6 +925,19 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       setOverview(ovData);
       setBookings(bkData);
       setResources(resData);
+
+      // Keep Station Detail drawer live synced if open without resetting selected station
+      if (selectedStationDetailRef.current) {
+        const curId = selectedStationDetailRef.current.station.id;
+        const curDate = stationDetailDateRef.current;
+        const updatedStation = ovData.liveStations.find((s) => s.id === curId);
+        const updatedRes = resData.find((r) => r.id === curId);
+        if (updatedStation) {
+          setSelectedStationDetail({ station: updatedStation, resource: updatedRes });
+        }
+        await loadStationDetailData(curId, curDate, false);
+      }
+
       // Process live incoming bookings and trigger alert ONLY if genuinely new booking arrived
       adminNotificationService.processLiveBookings(bkData);
       // Keep persistent admin notification drawer in sync with MongoDB
@@ -1185,7 +1247,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       manualForm.resourceId,
       manualForm.startTime,
       manualForm.endTime,
-      manualForm.numberOfPeople
+      manualForm.numberOfPeople,
+      manualForm.date
     );
 
     if (!valid || duration <= 0) {
@@ -1779,7 +1842,37 @@ export const AdminPage: React.FC<AdminPageProps> = ({
             }`}
           >
             <ImageIcon className="w-4 h-4 text-brand-gold" />
-            <span>Media & Menu Images</span>
+            <span>Media & Gallery</span>
+          </button>
+
+          <button
+            onClick={() => {
+              setSelectedTab('menu-images');
+              onNavigate('admin', { adminTab: 'menu-images' });
+            }}
+            className={`flex items-center gap-2 px-4 py-3 border-b-2 font-mono text-xs uppercase tracking-wider transition-all whitespace-nowrap ${
+              selectedTab === 'menu-images'
+                ? 'border-brand-orange text-brand-orange font-bold bg-brand-surface/40 rounded-t-xl'
+                : 'border-transparent text-brand-subtle hover:text-brand-cream hover:border-brand-border'
+            }`}
+          >
+            <Utensils className="w-4 h-4 text-brand-orange" />
+            <span>Menu Images</span>
+          </button>
+
+          <button
+            onClick={() => {
+              setSelectedTab('happy-hours');
+              onNavigate('admin', { adminTab: 'happy-hours' });
+            }}
+            className={`flex items-center gap-2 px-4 py-3 border-b-2 font-mono text-xs uppercase tracking-wider transition-all whitespace-nowrap ${
+              selectedTab === 'happy-hours'
+                ? 'border-emerald-400 text-emerald-400 font-bold bg-brand-surface/40 rounded-t-xl'
+                : 'border-transparent text-brand-subtle hover:text-brand-cream hover:border-brand-border'
+            }`}
+          >
+            <Timer className="w-4 h-4 text-emerald-400" />
+            <span>Happy Hours</span>
           </button>
 
           <button
@@ -2578,9 +2671,25 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       />
     )}
 
-    {/* MEDIA & MENU DISHES MANAGER (CLOUDINARY) */}
+    {/* MEDIA GALLERY MANAGER (CLOUDINARY) */}
     {selectedTab === 'media' && (
       <AdminMediaManager
+        passcode={passcode}
+        initialSubTab="all_website"
+      />
+    )}
+
+    {/* MENU IMAGES & DISHES MANAGER */}
+    {selectedTab === 'menu-images' && (
+      <AdminMediaManager
+        passcode={passcode}
+        initialSubTab="menu"
+      />
+    )}
+
+    {/* HAPPY HOURS & PROMOTIONAL PRICING MANAGER */}
+    {selectedTab === 'happy-hours' && (
+      <AdminHappyHoursManager
         passcode={passcode}
       />
     )}
@@ -2735,7 +2844,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                     manualForm.resourceId,
                     manualForm.startTime,
                     manualForm.endTime,
-                    manualForm.numberOfPeople
+                    manualForm.numberOfPeople,
+                    manualForm.date
                   );
                   const selectedRes = resources.find((r) => r.id === manualForm.resourceId);
                   const isPool = selectedRes?.category === 'pool';
@@ -2760,13 +2870,33 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
                         <div className="text-right">
                           <div className="text-[11px] font-mono text-brand-subtle">
-                            {isPool ? 'Pool Rate (₹4 / min)' : 'Base Rate'}
+                            {preview.isHappyHour ? (
+                              <span className="text-emerald-400 font-bold">Happy Hours Promo</span>
+                            ) : isPool ? (
+                              'Pool Rate (₹4 / min)'
+                            ) : (
+                              'Base Rate'
+                            )}
                           </div>
-                          <div className="text-base font-bold font-mono text-brand-gold mt-0.5">
-                            ₹{preview.price}
+                          <div className="flex items-center justify-end gap-2 mt-0.5">
+                            {preview.isHappyHour && (
+                              <span className="text-xs line-through text-brand-subtle font-mono">
+                                ₹{preview.regularPrice}
+                              </span>
+                            )}
+                            <span className={`text-base font-bold font-mono ${preview.isHappyHour ? 'text-emerald-400' : 'text-brand-gold'}`}>
+                              ₹{preview.price}
+                            </span>
                           </div>
                         </div>
                       </div>
+
+                      {preview.isHappyHour && (
+                        <div className="px-3 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-300 font-mono flex items-center justify-between">
+                          <span>🎉 Eligible for Happy Hours Promo</span>
+                          <span className="font-bold">Saves ₹{preview.discountAmount}</span>
+                        </div>
+                      )}
 
                       {/* Admin Custom Discount Section */}
                       <AdminDiscountSection
@@ -3560,7 +3690,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                       type="date"
                       required
                       value={editForm.date}
-                      onChange={(e) => setEditForm({ ...editForm, date: e.target.value })}
+                      onChange={(e) => handleEditTimeChange('date', e.target.value)}
                       className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3 py-2 text-brand-cream font-mono focus:outline-none focus:border-brand-gold"
                     />
                   </div>

@@ -29,10 +29,17 @@ import { AdminCentralizedImageManager } from './AdminCentralizedImageManager';
 
 interface AdminMediaManagerProps {
   passcode: string;
+  initialSubTab?: 'all_website' | 'menu' | 'gallery' | 'settings';
 }
 
-export const AdminMediaManager: React.FC<AdminMediaManagerProps> = ({ passcode }) => {
-  const [activeSubTab, setActiveSubTab] = useState<'all_website' | 'menu' | 'gallery' | 'settings'>('all_website');
+export const AdminMediaManager: React.FC<AdminMediaManagerProps> = ({ passcode, initialSubTab = 'all_website' }) => {
+  const [activeSubTab, setActiveSubTab] = useState<'all_website' | 'menu' | 'gallery' | 'settings'>(initialSubTab);
+
+  useEffect(() => {
+    if (initialSubTab) {
+      setActiveSubTab(initialSubTab);
+    }
+  }, [initialSubTab]);
 
   // Cloudinary Status
   const [status, setStatus] = useState<CloudinaryStatusResult | null>(null);

@@ -10,7 +10,7 @@ import {
   generateBookingId,
 } from '../utils/timezone';
 import { TimeSlot, Booking, CreateBookingRequest, ExtendBookingRequest } from '../types';
-import { calculateBookingPrice } from '../utils/pricing';
+import { calculateBookingPrice, evaluateHappyHours } from '../utils/pricing';
 import {
   bookingCreationLimiter,
   publicLookupLimiter,
@@ -25,6 +25,17 @@ const cancelBookingLimiter = createRateLimiter({
   max: 5,
   message: 'Too many cancellation attempts. Please try again later.',
 }).middleware;
+
+// GET /api/booking/happy-hours - Retrieve public Happy Hours promotion settings
+router.get('/happy-hours', async (_req: Request, res: Response) => {
+  try {
+    const settings = await dbService.getHappyHoursSettings();
+    return res.json({ success: true, data: settings });
+  } catch (err: any) {
+    console.error('Error fetching Happy Hours settings:', err);
+    return res.status(500).json({ success: false, error: 'Failed to retrieve Happy Hours settings.' });
+  }
+});
 
 // GET /api/booking/resources - Retrieve all gaming resources with live status
 router.get('/resources', async (req: Request, res: Response) => {
@@ -241,13 +252,39 @@ router.post('/', bookingCreationLimiter, async (req: Request, res: Response) => 
 
     const endTime = minutesToTime(endMins);
 
-    // Calculate server-verified total amount
-    const totalAmount = calculateBookingPrice(
-      resource.category,
-      durationMinutes,
-      numberOfPeople,
-      resource.ratePerHour
-    );
+    // Calculate server-verified total amount (with Happy Hours evaluation)
+    const happyHoursSettings = await dbService.getHappyHoursSettings();
+    let totalAmount = 0;
+    let originalPrice = 0;
+    let discountAmount = 0;
+    let discountReason: string | undefined = undefined;
+    let discountType: 'percentage' | 'fixed' | 'none' = 'none';
+
+    if (resource.category === 'pool') {
+      const hhEval = evaluateHappyHours(
+        'pool',
+        durationMinutes,
+        body.date,
+        body.startTime,
+        endTime,
+        happyHoursSettings
+      );
+      totalAmount = hhEval.finalPrice;
+      originalPrice = hhEval.regularPrice;
+      if (hhEval.discountApplied) {
+        discountAmount = hhEval.discountAmount;
+        discountType = 'fixed';
+        discountReason = hhEval.reason || 'Happy Hours Promotional Offer';
+      }
+    } else {
+      totalAmount = calculateBookingPrice(
+        resource.category,
+        durationMinutes,
+        numberOfPeople,
+        resource.ratePerHour
+      );
+      originalPrice = totalAmount;
+    }
 
     const bookingId = generateBookingId();
     const guestCode = await dbService.generateUniqueGuestCode();
@@ -271,6 +308,11 @@ router.post('/', bookingCreationLimiter, async (req: Request, res: Response) => 
       durationMinutes,
       numberOfPeople,
       totalAmount,
+      originalAmount: originalPrice,
+      originalPrice,
+      discountAmount: discountAmount > 0 ? discountAmount : undefined,
+      discountType: discountAmount > 0 ? discountType : undefined,
+      discountReason,
       status: 'confirmed',
       paymentStatus: (body.paymentStatus && ['paid', 'pending', 'unpaid'].includes(body.paymentStatus)) ? body.paymentStatus : 'unpaid',
       notes: body.notes ? body.notes.trim() : undefined,

@@ -238,6 +238,15 @@ app.get('/api/games', async (req, res) => {
     return res.status(500).json({ success: false, error: 'Failed to retrieve games.' });
   }
 });
+
+app.get('/api/happy-hours', async (_req, res) => {
+  try {
+    const settings = await dbService.getHappyHoursSettings();
+    return res.json({ success: true, data: settings });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: 'Failed to retrieve Happy Hours settings.' });
+  }
+});
 app.use('/api/booking', bookingsRouter);
 app.use('/api/bookings', bookingsRouter);
 app.use('/api/reservations', reservationsRouter);
