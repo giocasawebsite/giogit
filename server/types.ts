@@ -163,6 +163,9 @@ export interface Booking {
   updatedAt: string; // ISO string
   source: 'web' | 'admin' | 'phone';
   playerId?: string;
+  playerMongoId?: string;
+  gioId?: string;
+  whatsappNumber?: string;
   recurringScheduleId?: string;
   isRecurring?: boolean;
   attendanceStatus?: 'scheduled' | 'arrived' | 'not_coming' | 'skipped' | 'cancelled';
@@ -365,6 +368,8 @@ export interface TournamentRegistration {
   createdAt: string;
   updatedAt: string;
   playerId?: string;
+  playerMongoId?: string;
+  gioId?: string;
 }
 
 export interface TournamentResultStanding {
@@ -598,9 +603,11 @@ export type PlayerAcquisitionSource =
   | 'admin';
 
 export interface Player {
+  _id?: any;
   id: string; // 'ply-xxx'
-  gioId: string; // Permanent Public Unique ID: e.g. 'GIO-7K4P9X' or 'GIOKING23'
-  normalizedGioId?: string; // Uppercase alphanumeric normalized ID for uniqueness indexing
+  gioId: string; // Permanent Public Unique ID: e.g. 'GC-Sahil001'
+  normalizedGioId?: string; // Uppercase alphanumeric normalized ID for uniqueness indexing e.g. 'GCSAHIL001'
+  legacyGioIds?: string[]; // Historical pre-migration IDs (admin migration lookup only, never displayed active)
   referralCode: string; // e.g. 'REF-7K4P9X'
   referredBy?: string; // referrer's referralCode or gioId
   referralCount: number;
@@ -610,6 +617,7 @@ export interface Player {
   gamerTag: string;
   phone: string;
   normalizedPhone: string; // 10 digit normalized
+  whatsappNumber?: string;
   email?: string;
   avatarUrl?: string;
   dateOfBirth?: string;
@@ -679,6 +687,23 @@ export interface PlayerQueryParams {
   sortOrder?: 'asc' | 'desc';
   page?: number;
   limit?: number;
+}
+
+export interface AdminPlayerSuggestion {
+  mongoObjectId: string;
+  playerId: string;
+  gioId: string;
+  name: string;
+  phone: string;
+  normalizedPhone: string;
+  whatsappNumber?: string;
+  email?: string;
+  gamerTag: string;
+  membershipTier: MembershipTier;
+  loyaltyPoints: number;
+  bookingsCount: number;
+  favoritePlatform?: string;
+  favoriteGame?: string;
 }
 
 export interface PlayerTimelineEvent {

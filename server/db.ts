@@ -47,8 +47,15 @@ import {
   RecurringScheduleStatus,
   RecurringScheduleOccurrenceAction,
   DayOfWeek,
+  AdminPlayerSuggestion,
 } from './types';
 import { cloudinaryService } from './services/cloudinary';
+import {
+  playerIdService,
+  normalizeGioId,
+  isNewFormatPlayerId,
+  PLAYER_ID_COUNTER_NAME,
+} from './services/playerIdService';
 import { normalizeWhatsAppNumber, formatReadablePhone, DEFAULT_WHATSAPP_NUMBER, DEFAULT_DISPLAY_PHONE } from './utils/phone';
 import { timeToMinutes, minutesToTime, doIntervalsOverlap, getNowInKolkata, addDaysToDate, getDayOfWeekFromDate, isDateInRange, generateBookingId } from './utils/timezone';
 import { calculateBookingPrice, HappyHoursSettings, DEFAULT_HAPPY_HOURS_SETTINGS, evaluateHappyHours } from './utils/pricing';
@@ -667,6 +674,7 @@ class DatabaseService {
   private websiteImagesFilePath = path.join(DATA_DIR, 'website_images.json');
   private recurringSchedulesFilePath = path.join(DATA_DIR, 'recurring_schedules.json');
   private settingsFilePath = path.join(DATA_DIR, 'settings.json');
+  private countersFilePath = path.join(DATA_DIR, 'counters.json');
   private cachedAdminPasscode: string | null = null;
   private cachedContactSettings: ContactSettings | null = null;
   private cachedHappyHoursSettings: HappyHoursSettings | null = null;
@@ -813,6 +821,9 @@ class DatabaseService {
           await bookingsCol.createIndex({ status: 1 });
           await bookingsCol.createIndex({ recurringScheduleId: 1 });
           await bookingsCol.createIndex({ attendanceStatus: 1 });
+          await bookingsCol.createIndex({ playerId: 1 });
+          await bookingsCol.createIndex({ playerMongoId: 1 });
+          await bookingsCol.createIndex({ gioId: 1 });
         })(),
         (async () => {
           const resourcesCol = db.collection<GamingResource>('resources');
@@ -956,6 +967,8 @@ class DatabaseService {
           await playersCol.createIndex({ status: 1 });
           await playersCol.createIndex({ membershipTier: 1 });
           await playersCol.createIndex({ gamerTag: 1 });
+          await playersCol.createIndex({ legacyGioIds: 1 }, { sparse: true });
+          await playerIdService.ensureCounterAtLeast(db, 0);
         })(),
         (async () => {
           const loyaltyCol = db.collection<LoyaltyLedgerEntry>('loyalty_ledger');
@@ -2027,7 +2040,7 @@ class DatabaseService {
       if (filter?.paymentStatus) query.paymentStatus = filter.paymentStatus;
       if (filter?.search) {
         const regex = new RegExp(filter.search, 'i');
-        query.$or = [{ customerName: regex }, { phone: regex }, { id: regex }];
+        query.$or = [{ customerName: regex }, { phone: regex }, { id: regex }, { gioId: regex }];
       }
       bookings = await this.db.collection<Booking>('bookings').find(query).sort({ date: -1, startTime: 1 }).toArray();
     } else {
@@ -2051,7 +2064,8 @@ class DatabaseService {
           (b) =>
             b.customerName.toLowerCase().includes(s) ||
             b.phone.toLowerCase().includes(s) ||
-            b.id.toLowerCase().includes(s)
+            b.id.toLowerCase().includes(s) ||
+            (b.gioId && b.gioId.toLowerCase().includes(s))
         );
       }
       bookings.sort((a, b) => b.date.localeCompare(a.date) || a.startTime.localeCompare(b.startTime));
@@ -2171,7 +2185,10 @@ class DatabaseService {
   /**
    * Atomically creates a booking with conflict verification under mutex lock.
    */
-  async createBooking(booking: Booking): Promise<{ success: boolean; booking?: Booking; error?: string }> {
+  async createBooking(
+    booking: Booking,
+    options?: { updatePermanentProfile?: boolean }
+  ): Promise<{ success: boolean; booking?: Booking; error?: string }> {
     const lockKey = `${booking.resourceId}-${booking.date}`;
 
     return this.acquireLock(lockKey, async () => {
@@ -2226,7 +2243,7 @@ class DatabaseService {
 
       // 3. Link or create player profile in CRM
       try {
-        await this.linkPlayerToBooking(booking);
+        await this.linkPlayerToBooking(booking, options);
       } catch (crmErr) {
         console.warn('Non-fatal: Failed to link player to booking in CRM:', crmErr);
       }
@@ -4604,15 +4621,20 @@ class DatabaseService {
     // Search filter
     if (params.search && params.search.trim()) {
       const q = params.search.trim().toLowerCase();
+      const qNorm = normalizeGioId(params.search);
       filtered = filtered.filter((p) => {
         return (
           p.name.toLowerCase().includes(q) ||
           p.gamerTag.toLowerCase().includes(q) ||
           p.phone.includes(q) ||
           p.normalizedPhone.includes(q) ||
+          (p.whatsappNumber && p.whatsappNumber.toLowerCase().includes(q)) ||
+          (p.gioId && p.gioId.toLowerCase().includes(q)) ||
+          (p.normalizedGioId && qNorm && p.normalizedGioId.includes(qNorm)) ||
           (p.email && p.email.toLowerCase().includes(q)) ||
           p.tags.some((t) => t.toLowerCase().includes(q)) ||
-          (p.favoriteGame && p.favoriteGame.toLowerCase().includes(q))
+          (p.favoriteGame && p.favoriteGame.toLowerCase().includes(q)) ||
+          p.id.toLowerCase() === q
         );
       });
     }
@@ -4657,19 +4679,154 @@ class DatabaseService {
     };
   }
 
-  async generateUniqueGioId(): Promise<string> {
-    const len = 6;
-    for (let attempt = 0; attempt < 50; attempt++) {
-      let code = '';
-      for (let i = 0; i < len; i++) {
-        const idx = crypto.randomInt(0, GIO_ID_ALPHABET.length);
-        code += GIO_ID_ALPHABET[idx];
-      }
-      const gioId = `GIO-${code}`;
-      const existing = await this.getPlayerByGioId(gioId);
-      if (!existing) return gioId;
+  async generateUniqueGioId(fullName = 'Player'): Promise<string> {
+    const generated = await playerIdService.generateNextPlayerId(
+      this.isMongoConnected ? this.db : null,
+      fullName,
+      { fileCounterPath: this.countersFilePath }
+    );
+    return generated.gioId;
+  }
+
+  /**
+   * Search active CRM players for Admin Manual Booking autocomplete & quick lookup.
+   * Supports partial names, word prefixes, initials (e.g. "SM" -> "Sahil Mishra"),
+   * phone digits, and canonical GC-[FirstName][Seq] IDs.
+   */
+  async searchPlayersAutocomplete(rawQuery: string, limit = 10): Promise<AdminPlayerSuggestion[]> {
+    const q = (rawQuery || '').trim();
+    if (!q) return [];
+
+    const qLower = q.toLowerCase();
+    const qDigits = q.replace(/\D/g, '');
+    const qAlpha = qLower.replace(/[^a-z]/g, '');
+    const qNormId = normalizeGioId(q);
+
+    let candidates: Player[] = [];
+    if (this.isMongoConnected && this.db) {
+      candidates = await this.db
+        .collection<Player>('players')
+        .find({ status: { $ne: 'archived' } })
+        .toArray();
+    } else {
+      candidates = this.filePlayers.filter((p) => p.status !== 'archived');
     }
-    return `GIO-${Date.now().toString(36).toUpperCase().slice(-6)}`;
+
+    const scored: Array<{ score: number; player: Player }> = [];
+
+    for (const p of candidates) {
+      const nameLower = (p.name || '').toLowerCase();
+      const nameTokens = nameLower.split(/\s+/).filter(Boolean);
+      const initials = nameTokens.map((t) => t[0]).join('');
+      const gamerLower = (p.gamerTag || '').toLowerCase();
+      const gioLower = (p.gioId || '').toLowerCase();
+      const gioNorm = (p.normalizedGioId || normalizeGioId(p.gioId || '')).toUpperCase();
+      const emailLower = (p.email || '').toLowerCase();
+      const phoneDigits = (p.normalizedPhone || this.normalizePhone(p.phone || '')).replace(/\D/g, '');
+      const whatsappDigits = (p.whatsappNumber || '').replace(/\D/g, '');
+
+      let score = 0;
+
+      if (qNormId && (gioNorm === qNormId || gioLower === qLower)) {
+        score = Math.max(score, 100);
+      } else if (qDigits.length >= 6 && (phoneDigits === qDigits || whatsappDigits === qDigits)) {
+        score = Math.max(score, 98);
+      } else if (nameLower === qLower) {
+        score = Math.max(score, 95);
+      } else if (nameLower.startsWith(qLower)) {
+        score = Math.max(score, 88);
+      } else if (nameTokens.some((tok) => tok.startsWith(qLower))) {
+        score = Math.max(score, 80);
+      } else if (qAlpha.length >= 2 && initials.startsWith(qAlpha)) {
+        score = Math.max(score, 76);
+      } else if (qNormId && (gioNorm.includes(qNormId) || gioLower.includes(qLower))) {
+        score = Math.max(score, 74);
+      } else if (qDigits.length >= 3 && (phoneDigits.includes(qDigits) || whatsappDigits.includes(qDigits))) {
+        score = Math.max(score, 70);
+      } else if (gamerLower.startsWith(qLower) || gamerLower.includes(qLower)) {
+        score = Math.max(score, 62);
+      } else if (nameLower.includes(qLower)) {
+        score = Math.max(score, 58);
+      } else if (qLower.includes('@') && emailLower.includes(qLower)) {
+        score = Math.max(score, 50);
+      }
+
+      if (score > 0) {
+        scored.push({ score, player: p });
+      }
+    }
+
+    scored.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      const bCount = b.player.stats?.bookingsCount || 0;
+      const aCount = a.player.stats?.bookingsCount || 0;
+      if (bCount !== aCount) return bCount - aCount;
+      return (a.player.name || '').localeCompare(b.player.name || '');
+    });
+
+    return scored.slice(0, Math.min(25, Math.max(1, limit))).map(({ player }) => ({
+      mongoObjectId: (player as any)._id ? String((player as any)._id) : player.id,
+      playerId: player.id,
+      gioId: player.gioId,
+      name: player.name,
+      gamerTag: player.gamerTag,
+      phone: player.phone,
+      normalizedPhone: player.normalizedPhone,
+      whatsappNumber: player.whatsappNumber,
+      email: player.email,
+      membershipTier: player.membershipTier,
+      loyaltyPoints: player.loyalty?.pointsBalance || 0,
+      bookingsCount: player.stats?.bookingsCount || 0,
+      favoritePlatform: player.favoritePlatform,
+      favoriteGame: player.favoriteGame,
+    }));
+  }
+
+  /**
+   * Restricted Admin-only lookup by historical pre-migration ID (e.g. GIO-SNFFBP)
+   * without surfacing legacy IDs as active in CRM or customer screens.
+   */
+  async adminLookupPlayerByOldId(oldIdRaw: string): Promise<{
+    found: boolean;
+    oldGioId: string;
+    player?: Player;
+    migrationRecord?: any;
+  }> {
+    const clean = (oldIdRaw || '').trim().toUpperCase();
+    const altWithHyphen = clean.startsWith('GIO-') ? clean : (clean.startsWith('GIO') ? `GIO-${clean.slice(3)}` : clean);
+    const cleanCandidates = Array.from(new Set([clean, altWithHyphen])).filter(Boolean);
+
+    if (cleanCandidates.length === 0) {
+      return { found: false, oldGioId: '' };
+    }
+
+    if (this.isMongoConnected && this.db) {
+      const migCol = this.db.collection('player_id_migrations');
+      const migDoc = await migCol.findOne({ oldGioId: { $in: cleanCandidates } });
+      let player: Player | null = null;
+      if (migDoc?.playerId) {
+        player = await this.getPlayerById(migDoc.playerId);
+      }
+      if (!player) {
+        player = await this.db.collection<Player>('players').findOne({
+          legacyGioIds: { $in: cleanCandidates },
+        });
+      }
+      if (!player) {
+        return { found: false, oldGioId: clean };
+      }
+      return {
+        found: true,
+        oldGioId: migDoc?.oldGioId || clean,
+        player,
+        migrationRecord: migDoc || undefined,
+      };
+    }
+
+    const player = this.filePlayers.find((p) =>
+      Array.isArray(p.legacyGioIds) && p.legacyGioIds.some((leg: string) => cleanCandidates.includes(leg.toUpperCase()))
+    );
+    return player ? { found: true, oldGioId: clean, player } : { found: false, oldGioId: clean };
   }
 
   async generateUniqueReferralCode(): Promise<string> {
@@ -4694,58 +4851,44 @@ class DatabaseService {
     return this.filePlayers.find((p) => p.id === id) || null;
   }
 
-  validateCustomGioId(rawId: string): { valid: boolean; error?: string; normalized?: string } {
-    if (!rawId || typeof rawId !== 'string') {
-      return { valid: false, error: 'Gio ID is required.' };
-    }
-    const clean = rawId.trim().toUpperCase();
-    if (!clean.startsWith('GIO')) {
-      return { valid: false, error: 'Custom Player ID must start with GIO (e.g. GIOKING23, GIOPLAYER101).' };
-    }
-    if (clean.length < 6) {
-      return { valid: false, error: 'Custom Player ID must be at least 6 characters long (e.g. GIOFC24).' };
-    }
-    if (clean.length > 20) {
-      return { valid: false, error: 'Custom Player ID cannot exceed 20 characters.' };
-    }
-    const suffix = clean.slice(3);
-    if (!/^[A-Z0-9]+$/.test(suffix)) {
-      return { valid: false, error: 'Only uppercase letters and numbers are allowed after GIO (no spaces or special characters).' };
-    }
-    return { valid: true, normalized: clean };
+  validateCustomGioId(_rawId: string): { valid: boolean; error?: string; normalized?: string } {
+    return {
+      valid: false,
+      error: 'Player IDs are automatically generated sequentially in GC-[FirstName][Number] format (e.g. GC-Sahil001). Custom IDs are no longer used.',
+    };
   }
 
-  async isGioIdAvailable(rawId: string): Promise<{ available: boolean; error?: string; normalized?: string }> {
-    const val = this.validateCustomGioId(rawId);
-    if (!val.valid) {
-      return { available: false, error: val.error };
-    }
-    const normalized = val.normalized!;
-    const existing = await this.getPlayerByGioId(normalized);
-    if (existing) {
-      return { available: false, error: 'This Gio ID is already taken. Please choose another.', normalized };
-    }
-    return { available: true, normalized };
+  async isGioIdAvailable(_rawId: string): Promise<{ available: boolean; error?: string; normalized?: string }> {
+    return {
+      available: false,
+      error: 'Player IDs are automatically assigned sequentially upon registration (e.g. GC-Sahil001).',
+    };
   }
 
   async getPlayerByGioId(gioId: string): Promise<Player | null> {
     if (!gioId) return null;
-    const clean = gioId.trim().toUpperCase();
+    const raw = gioId.trim();
+    const norm = normalizeGioId(raw);
+    if (!norm) return null;
+
     if (this.isMongoConnected && this.db) {
+      const escaped = raw.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
       return this.db.collection<Player>('players').findOne({
         $or: [
-          { gioId: clean },
-          { normalizedGioId: clean },
-          { gioId: clean.startsWith('GIO-') ? clean : `GIO-${clean}` },
-          { gioId: { $regex: new RegExp(`^${clean.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&')}$`, 'i') } }
-        ]
+          { gioId: raw },
+          { normalizedGioId: norm },
+          { gioId: { $regex: new RegExp(`^${escaped}$`, 'i') } },
+        ],
       });
     }
-    return this.filePlayers.find((p) => {
-      const pId = p.gioId?.toUpperCase();
-      const pNorm = (p as any).normalizedGioId?.toUpperCase();
-      return pId === clean || pNorm === clean || pId === (clean.startsWith('GIO-') ? clean : `GIO-${clean}`);
-    }) || null;
+
+    return (
+      this.filePlayers.find((p) => {
+        const pRaw = (p.gioId || '').trim();
+        const pNorm = (p.normalizedGioId || normalizeGioId(pRaw)).toUpperCase();
+        return pRaw.toLowerCase() === raw.toLowerCase() || pNorm === norm;
+      }) || null
+    );
   }
 
   async getPlayerByReferralCode(code: string): Promise<Player | null> {
@@ -5214,176 +5357,227 @@ class DatabaseService {
       throw new Error('Valid 10-digit mobile number is required.');
     }
 
-    // Check for duplicate player with active status
-    const existing = await this.getPlayerByPhone(normalizedPhone);
-    if (existing && existing.status !== 'archived') {
-      throw new Error(`A player profile already exists with mobile number ${data.phone} (${existing.name} • @${existing.gamerTag} • ID: ${existing.gioId}).`);
-    }
-
-    const nowIso = new Date().toISOString();
-    const id = `ply-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-    const gamerTag = data.gamerTag && data.gamerTag.trim() ? data.gamerTag.trim() : data.name.trim().split(' ')[0] + '_' + Math.floor(100 + Math.random() * 900);
-    
-    let gioId: string;
-    let normalizedGioId: string;
-
-    if (data.gioId && data.gioId.trim()) {
-      const val = this.validateCustomGioId(data.gioId.trim());
-      if (!val.valid) {
-        throw new Error(val.error || 'Invalid custom Gio ID.');
+    return this.acquireLock(`player_phone_${normalizedPhone}`, async () => {
+      // Re-check for duplicate active player inside mutex lock before allocating global ID
+      const existing = await this.getPlayerByPhone(normalizedPhone);
+      if (existing && existing.status !== 'archived') {
+        throw new Error(`A player profile already exists with mobile number ${data.phone} (${existing.name} • @${existing.gamerTag} • ID: ${existing.gioId}).`);
       }
-      const cleanId = val.normalized!;
-      // Lock on the specific Gio ID to prevent concurrent duplicate registrations
-      const existingWithId = await this.getPlayerByGioId(cleanId);
-      if (existingWithId && existingWithId.status !== 'archived') {
-        throw new Error('This Gio ID is already taken. Please choose another.');
+
+      const nowIso = new Date().toISOString();
+      const id = `ply-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+      const cleanName = data.name!.trim();
+      const gamerTag = data.gamerTag && data.gamerTag.trim()
+        ? data.gamerTag.trim()
+        : cleanName.split(' ')[0] + '_' + Math.floor(100 + Math.random() * 900);
+
+      // Generate canonical sequential Player ID (GC-[CompleteFirstName][GlobalSequentialNumber])
+      const generated = await playerIdService.generateNextPlayerId(
+        this.isMongoConnected ? this.db : null,
+        cleanName,
+        { fileCounterPath: this.countersFilePath }
+      );
+      const gioId = generated.gioId;
+      const normalizedGioId = generated.normalizedGioId;
+
+      const referralCode = data.referralCode || await this.generateUniqueReferralCode();
+
+      const initialNotes: StaffNote[] = [];
+      if (Array.isArray(data.notes)) {
+        initialNotes.push(...data.notes);
+      } else if (typeof (data as any).notes === 'string' && (data as any).notes.trim()) {
+        initialNotes.push({
+          id: `note-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+          text: (data as any).notes.trim(),
+          author: 'Staff Admin',
+          createdAt: nowIso,
+        });
       }
-      gioId = cleanId;
-      normalizedGioId = cleanId;
-    } else {
-      gioId = await this.generateUniqueGioId();
-      normalizedGioId = gioId.replace(/[^A-Z0-9]/gi, '').toUpperCase();
-    }
 
-    const referralCode = data.referralCode || await this.generateUniqueReferralCode();
+      const initialReminders: FollowUpReminder[] = Array.isArray(data.reminders) ? data.reminders : [];
 
-    const initialNotes: StaffNote[] = [];
-    if (Array.isArray(data.notes)) {
-      initialNotes.push(...data.notes);
-    } else if (typeof (data as any).notes === 'string' && (data as any).notes.trim()) {
-      initialNotes.push({
-        id: `note-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
-        text: (data as any).notes.trim(),
-        author: 'Staff Admin',
+      const player: Player = {
+        id,
+        gioId,
+        normalizedGioId,
+        referralCode,
+        name: cleanName,
+        gamerTag,
+        phone: data.phone!.trim(),
+        normalizedPhone,
+        whatsappNumber: data.whatsappNumber ? data.whatsappNumber.trim() : undefined,
+        email: data.email ? data.email.trim().toLowerCase() : undefined,
+        avatarUrl: data.avatarUrl || undefined,
+        dateOfBirth: data.dateOfBirth,
+        favoriteGame: data.favoriteGame || 'EA Sports FC 25',
+        favoritePlatform: data.favoritePlatform || 'ps5',
+        membershipTier: data.membershipTier || 'standard',
+        status: 'active',
+        source: data.source || 'player_registration',
+        sources: data.sources || (data.source ? [data.source] : ['player_registration']),
+        identityVerificationStatus: data.identityVerificationStatus || 'verified',
+        notes: initialNotes,
+        reminders: initialReminders,
+        tags: data.tags || ['New Player'],
+        consent: {
+          whatsappUpdates: data.consent?.whatsappUpdates ?? true,
+          emailUpdates: data.consent?.emailUpdates ?? true,
+        },
+        loyalty: {
+          pointsBalance: data.loyalty?.pointsBalance || 0,
+          lifetimePoints: data.loyalty?.lifetimePoints || 0,
+          tier: data.membershipTier || 'standard',
+        },
+        stats: {
+          tournamentCount: 0,
+          tournamentWins: 0,
+          bookingsCount: 0,
+          completedBookingsCount: 0,
+          totalHoursPlayed: 0,
+          totalSpend: 0,
+          firstVisitDate: nowIso.slice(0, 10),
+          lastVisitDate: nowIso.slice(0, 10),
+          lastActivityDate: nowIso,
+          ...data.stats,
+        },
+        referralCount: 0,
+        successfulReferralCount: 0,
+        referredBy: data.referredBy ? data.referredBy.trim().toUpperCase() : undefined,
         createdAt: nowIso,
-      });
-    }
+        updatedAt: nowIso,
+      };
 
-    const initialReminders: FollowUpReminder[] = Array.isArray(data.reminders) ? data.reminders : [];
-
-    const player: Player = {
-      id,
-      gioId,
-      normalizedGioId,
-      referralCode,
-      name: data.name.trim(),
-      gamerTag,
-      phone: data.phone.trim(),
-      normalizedPhone,
-      email: data.email ? data.email.trim().toLowerCase() : undefined,
-      avatarUrl: data.avatarUrl || undefined,
-      dateOfBirth: data.dateOfBirth,
-      favoriteGame: data.favoriteGame || 'EA Sports FC 25',
-      favoritePlatform: data.favoritePlatform || 'ps5',
-      membershipTier: data.membershipTier || 'standard',
-      status: 'active',
-      source: data.source || 'player_registration',
-      sources: data.sources || (data.source ? [data.source] : ['player_registration']),
-      identityVerificationStatus: data.identityVerificationStatus || 'verified',
-      notes: initialNotes,
-      reminders: initialReminders,
-      tags: data.tags || ['New Player'],
-      consent: {
-        whatsappUpdates: data.consent?.whatsappUpdates ?? true,
-        emailUpdates: data.consent?.emailUpdates ?? true,
-      },
-      loyalty: {
-        pointsBalance: data.loyalty?.pointsBalance || 0,
-        lifetimePoints: data.loyalty?.lifetimePoints || 0,
-        tier: data.membershipTier || 'standard',
-      },
-      stats: {
-        tournamentCount: 0,
-        tournamentWins: 0,
-        bookingsCount: 0,
-        completedBookingsCount: 0,
-        totalHoursPlayed: 0,
-        totalSpend: 0,
-        firstVisitDate: nowIso.slice(0, 10),
-        lastVisitDate: nowIso.slice(0, 10),
-        lastActivityDate: nowIso,
-        ...data.stats,
-      },
-      referralCount: 0,
-      successfulReferralCount: 0,
-      referredBy: data.referredBy ? data.referredBy.trim().toUpperCase() : undefined,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-
-    if (this.isMongoConnected && this.db) {
-      await this.db.collection<Player>('players').insertOne(player);
-    } else {
-      this.filePlayers.push(player);
-      this.savePlayersToFile();
-    }
-
-    // Process referral linkage if referredBy was provided
-    if (player.referredBy) {
-      try {
-        const refCode = player.referredBy;
-        const referrer = (await this.getPlayerByReferralCode(refCode)) || (await this.getPlayerByGioId(refCode));
-        if (referrer && referrer.id !== player.id) {
-          const referralRecord: Referral = {
-            id: `ref-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
-            referrerPlayerId: referrer.id,
-            referrerGioId: referrer.gioId,
-            referrerName: referrer.name,
-            referredPlayerId: player.id,
-            referredGioId: player.gioId,
-            referredName: player.name,
-            referralCode: refCode,
-            status: 'pending',
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          };
-
-          if (this.isMongoConnected && this.db) {
-            await this.db.collection<Referral>('referrals').insertOne(referralRecord);
-          } else {
-            this.fileReferrals.push(referralRecord);
-            this.saveReferralsToFile();
-          }
-
-          // Increment referrer's pending referral count
-          await this.updatePlayer(referrer.id, {
-            referralCount: (referrer.referralCount || 0) + 1,
-          } as any);
-
-          // If welcome bonus is configured for referred players
-          const rules = await this.getLoyaltyRules();
-          if (rules.rulesEnabled.referredWelcome && rules.referredWelcomeBonus > 0) {
-            await this.adjustPlayerLoyalty(
-              player.id,
-              rules.referredWelcomeBonus,
-              'bonus',
-              `Welcome Bonus (Referred by ${referrer.name})`,
-              referralRecord.id,
-              `referred_welcome_${player.id}`
-            );
-          }
-        }
-      } catch (refErr) {
-        console.warn('Error processing referral link for new player:', refErr);
+      if (this.isMongoConnected && this.db) {
+        await this.db.collection<Player>('players').insertOne(player);
+      } else {
+        this.filePlayers.push(player);
+        this.savePlayersToFile();
       }
+
+      // Process referral linkage if referredBy was provided
+      if (player.referredBy) {
+        try {
+          const refCode = player.referredBy;
+          const referrer = (await this.getPlayerByReferralCode(refCode)) || (await this.getPlayerByGioId(refCode));
+          if (referrer && referrer.id !== player.id) {
+            const referralRecord: Referral = {
+              id: `ref-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+              referrerPlayerId: referrer.id,
+              referrerGioId: referrer.gioId,
+              referrerName: referrer.name,
+              referredPlayerId: player.id,
+              referredGioId: player.gioId,
+              referredName: player.name,
+              referralCode: refCode,
+              status: 'pending',
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            };
+
+            if (this.isMongoConnected && this.db) {
+              await this.db.collection<Referral>('referrals').insertOne(referralRecord);
+            } else {
+              this.fileReferrals.push(referralRecord);
+              this.saveReferralsToFile();
+            }
+
+            // Increment referrer's pending referral count
+            await this.updatePlayer(referrer.id, {
+              referralCount: (referrer.referralCount || 0) + 1,
+            } as any);
+
+            // If welcome bonus is configured for referred players
+            const rules = await this.getLoyaltyRules();
+            if (rules.rulesEnabled.referredWelcome && rules.referredWelcomeBonus > 0) {
+              await this.adjustPlayerLoyalty(
+                player.id,
+                rules.referredWelcomeBonus,
+                'bonus',
+                `Welcome Bonus (Referred by ${referrer.name})`,
+                referralRecord.id,
+                `referred_welcome_${player.id}`
+              );
+            }
+          }
+        } catch (refErr) {
+          console.warn('Error processing referral link for new player:', refErr);
+        }
+      }
+
+      // Record registration automation event
+      await this.recordAutomationEvent({
+        eventType: 'player.registered',
+        entityId: player.id,
+        entityType: 'player',
+        payload: {
+          gioId: player.gioId,
+          referralCode: player.referralCode,
+          name: player.name,
+          gamerTag: player.gamerTag,
+          phone: player.phone,
+        },
+        idempotencyKey: `auto_player_registered_${player.id}`,
+      });
+
+      return player;
+    });
+  }
+
+  /**
+   * Concurrency-safe website/public registration handler.
+   * Serializes per normalized phone number so simultaneous requests never create duplicate profiles
+   * or consume duplicate global sequence numbers.
+   */
+  async registerOrUpdatePlayerPublic(payload: {
+    name: string;
+    phone: string;
+    whatsappNumber?: string;
+    email?: string;
+    gamerTag?: string;
+    favoriteGame?: string;
+    favoritePlatform?: string;
+    dateOfBirth?: string;
+    referredBy?: string;
+  }): Promise<{ isExisting: boolean; player: Player }> {
+    const cleanPhone = (payload.phone || '').trim();
+    const normalizedPhone = this.normalizePhone(cleanPhone);
+    if (normalizedPhone.length < 10) {
+      throw new Error('Valid 10-digit mobile number is required.');
     }
 
-    // Record registration automation event
-    await this.recordAutomationEvent({
-      eventType: 'player.registered',
-      entityId: player.id,
-      entityType: 'player',
-      payload: {
-        gioId: player.gioId,
-        referralCode: player.referralCode,
-        name: player.name,
-        gamerTag: player.gamerTag,
-        phone: player.phone,
-      },
-      idempotencyKey: `auto_player_registered_${player.id}`,
-    });
+    return this.acquireLock(`public_register_${normalizedPhone}`, async () => {
+      const existing = await this.getPlayerByPhone(normalizedPhone);
+      if (existing && existing.status !== 'archived') {
+        const updated = await this.updatePlayer(existing.id, {
+          name: payload.name.trim() || existing.name,
+          gamerTag: payload.gamerTag && payload.gamerTag.trim() ? payload.gamerTag.trim() : existing.gamerTag,
+          whatsappNumber: payload.whatsappNumber ? payload.whatsappNumber.trim() : existing.whatsappNumber,
+          email: payload.email ? payload.email.trim().toLowerCase() : existing.email,
+          favoriteGame: payload.favoriteGame || existing.favoriteGame,
+          favoritePlatform: (payload.favoritePlatform as any) || existing.favoritePlatform,
+          dateOfBirth: payload.dateOfBirth || existing.dateOfBirth,
+          identityVerificationStatus: 'verified',
+        });
+        return { isExisting: true, player: updated || existing };
+      }
 
-    return player;
+      const created = await this.createPlayer({
+        name: payload.name.trim(),
+        gamerTag: payload.gamerTag && payload.gamerTag.trim() ? payload.gamerTag.trim() : undefined,
+        phone: cleanPhone,
+        whatsappNumber: payload.whatsappNumber ? payload.whatsappNumber.trim() : undefined,
+        email: payload.email ? payload.email.trim().toLowerCase() : undefined,
+        favoriteGame: payload.favoriteGame || 'EA Sports FC 25',
+        favoritePlatform: (payload.favoritePlatform as any) || 'ps5',
+        dateOfBirth: payload.dateOfBirth,
+        source: 'player_registration',
+        sources: ['player_registration'],
+        identityVerificationStatus: 'verified',
+        tags: ['Registered Member'],
+        referredBy: payload.referredBy ? payload.referredBy.trim().toUpperCase() : undefined,
+      });
+      return { isExisting: false, player: created };
+    });
   }
 
   async updatePlayer(id: string, updates: Partial<Player>): Promise<Player | null> {
@@ -5408,6 +5602,7 @@ class DatabaseService {
       gamerTag: updates.gamerTag ? updates.gamerTag.trim() : existing.gamerTag,
       phone: updates.phone ? updates.phone.trim() : existing.phone,
       normalizedPhone,
+      whatsappNumber: updates.whatsappNumber !== undefined ? (updates.whatsappNumber ? updates.whatsappNumber.trim() : undefined) : existing.whatsappNumber,
       email: updates.email !== undefined ? (updates.email ? updates.email.trim().toLowerCase() : undefined) : existing.email,
       avatarUrl: updates.avatarUrl !== undefined ? updates.avatarUrl : existing.avatarUrl,
       dateOfBirth: updates.dateOfBirth !== undefined ? updates.dateOfBirth : existing.dateOfBirth,
@@ -5435,6 +5630,7 @@ class DatabaseService {
       ...safeUpdates,
       id: existing.id,
       gioId: existing.gioId,
+      normalizedGioId: existing.normalizedGioId || normalizeGioId(existing.gioId || ''),
       referralCode: existing.referralCode,
       createdAt: existing.createdAt,
     };
@@ -5627,20 +5823,36 @@ class DatabaseService {
     if (!player) return null;
 
     const norm = player.normalizedPhone;
+    const mongoIdStr = (player as any)._id ? String((player as any)._id) : undefined;
+    const scopedMatch = (extraPhoneClause = true) => {
+      const orClauses: any[] = [{ playerId: player.id }];
+      if (mongoIdStr) orClauses.push({ playerMongoId: mongoIdStr });
+      if (extraPhoneClause) {
+        orClauses.push({
+          $and: [
+            { $or: [{ playerId: { $exists: false } }, { playerId: null }, { playerId: '' }] },
+            { $or: [{ phone: player.phone }, { phone: norm }] },
+          ],
+        });
+      }
+      return { $or: orClauses };
+    };
 
     // 1. Linked tournament registrations
     let registrations: TournamentRegistration[] = [];
     if (this.isMongoConnected && this.db) {
       registrations = await this.db
         .collection<TournamentRegistration>('tournament_registrations')
-        .find({
-          $or: [{ playerId: player.id }, { phone: player.phone }, { phone: norm }],
-        })
+        .find(scopedMatch())
         .sort({ createdAt: -1 })
         .toArray();
     } else {
       registrations = this.fileRegistrations
-        .filter((r) => r.playerId === player.id || r.phone === player.phone || this.normalizePhone(r.phone) === norm)
+        .filter((r) =>
+          r.playerId === player.id ||
+          (mongoIdStr && r.playerMongoId === mongoIdStr) ||
+          (!r.playerId && (r.phone === player.phone || this.normalizePhone(r.phone) === norm))
+        )
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     }
 
@@ -5649,14 +5861,16 @@ class DatabaseService {
     if (this.isMongoConnected && this.db) {
       bookings = await this.db
         .collection<Booking>('bookings')
-        .find({
-          $or: [{ playerId: player.id }, { phone: player.phone }, { phone: norm }],
-        })
+        .find(scopedMatch())
         .sort({ date: -1, startTime: -1 })
         .toArray();
     } else {
       bookings = this.fileBookings
-        .filter((b) => b.playerId === player.id || b.phone === player.phone || this.normalizePhone(b.phone) === norm)
+        .filter((b) =>
+          b.playerId === player.id ||
+          (mongoIdStr && b.playerMongoId === mongoIdStr) ||
+          (!b.playerId && (b.phone === player.phone || this.normalizePhone(b.phone) === norm))
+        )
         .sort((a, b) => b.date.localeCompare(a.date) || b.startTime.localeCompare(a.startTime));
     }
 
@@ -5962,28 +6176,43 @@ class DatabaseService {
     if (!player) return null;
 
     const norm = player.normalizedPhone;
+    const mongoIdStr = (player as any)._id ? String((player as any)._id) : undefined;
+    const scopedMatch = {
+      $or: [
+        { playerId: player.id },
+        ...(mongoIdStr ? [{ playerMongoId: mongoIdStr }] : []),
+        {
+          $and: [
+            { $or: [{ playerId: { $exists: false } }, { playerId: null }, { playerId: '' }] },
+            { $or: [{ phone: player.phone }, { phone: norm }] },
+          ],
+        },
+      ],
+    };
 
     // 1. All bookings for this player
     let playerBookings: Booking[] = [];
     if (this.isMongoConnected && this.db) {
-      playerBookings = await this.db.collection<Booking>('bookings').find({
-        $or: [{ playerId: player.id }, { phone: player.phone }, { phone: norm }],
-      }).toArray();
+      playerBookings = await this.db.collection<Booking>('bookings').find(scopedMatch).toArray();
     } else {
       playerBookings = this.fileBookings.filter(
-        (b) => b.playerId === player.id || b.phone === player.phone || (norm && this.normalizePhone(b.phone) === norm)
+        (b) =>
+          b.playerId === player.id ||
+          (mongoIdStr && b.playerMongoId === mongoIdStr) ||
+          (!b.playerId && (b.phone === player.phone || (norm && this.normalizePhone(b.phone) === norm)))
       );
     }
 
     // 2. All tournament registrations for this player
     let playerRegistrations: TournamentRegistration[] = [];
     if (this.isMongoConnected && this.db) {
-      playerRegistrations = await this.db.collection<TournamentRegistration>('tournament_registrations').find({
-        $or: [{ playerId: player.id }, { phone: player.phone }, { phone: norm }],
-      }).toArray();
+      playerRegistrations = await this.db.collection<TournamentRegistration>('tournament_registrations').find(scopedMatch).toArray();
     } else {
       playerRegistrations = this.fileRegistrations.filter(
-        (r) => r.playerId === player.id || r.phone === player.phone || (norm && this.normalizePhone(r.phone) === norm)
+        (r) =>
+          r.playerId === player.id ||
+          (mongoIdStr && r.playerMongoId === mongoIdStr) ||
+          (!r.playerId && (r.phone === player.phone || (norm && this.normalizePhone(r.phone) === norm)))
       );
     }
 
@@ -6179,17 +6408,25 @@ class DatabaseService {
       await this.updatePlayer(player.id, updatePayload);
     }
 
-    // Attach playerId to registration
+    // Attach playerId, playerMongoId, and gioId to registration
     if (player) {
+      const mongoIdStr = (player as any)._id ? String((player as any)._id) : undefined;
       registration.playerId = player.id;
+      registration.playerMongoId = mongoIdStr;
+      registration.gioId = player.gioId;
       if (this.isMongoConnected && this.db) {
         await this.db
           .collection<TournamentRegistration>('tournament_registrations')
-          .updateOne({ id: registration.id }, { $set: { playerId: player.id } });
+          .updateOne(
+            { id: registration.id },
+            { $set: { playerId: player.id, playerMongoId: mongoIdStr, gioId: player.gioId } }
+          );
       } else {
         const idx = this.fileRegistrations.findIndex((r) => r.id === registration.id);
         if (idx !== -1) {
           this.fileRegistrations[idx].playerId = player.id;
+          this.fileRegistrations[idx].playerMongoId = mongoIdStr;
+          this.fileRegistrations[idx].gioId = player.gioId;
         } else {
           this.fileRegistrations.push(registration);
         }
@@ -6255,15 +6492,32 @@ class DatabaseService {
     return player;
   }
 
-  async linkPlayerToBooking(booking: Booking): Promise<Player> {
+  async linkPlayerToBooking(
+    booking: Booking,
+    options?: { updatePermanentProfile?: boolean }
+  ): Promise<Player> {
     const norm = this.normalizePhone(booking.phone);
-    if (!norm) return null as any;
+    if (!norm && !booking.playerId && !booking.playerMongoId && !booking.gioId) return null as any;
 
     let player: Player | null = null;
+    let matchedExplicitSelection = false;
+
     if (booking.playerId) {
       player = await this.getPlayerById(booking.playerId);
+      if (player) matchedExplicitSelection = true;
     }
-    if (!player) {
+    if (!player && booking.playerMongoId && this.isMongoConnected && this.db) {
+      const { ObjectId } = await import('mongodb');
+      if (ObjectId.isValid(booking.playerMongoId)) {
+        player = await this.db.collection<Player>('players').findOne({ _id: new ObjectId(booking.playerMongoId) as any });
+        if (player) matchedExplicitSelection = true;
+      }
+    }
+    if (!player && booking.gioId) {
+      player = await this.getPlayerByGioId(booking.gioId);
+      if (player) matchedExplicitSelection = true;
+    }
+    if (!player && norm) {
       player = await this.getPlayerByPhone(norm);
     }
 
@@ -6276,6 +6530,7 @@ class DatabaseService {
       player = await this.createPlayer({
         name: booking.customerName.trim(),
         phone: booking.phone.trim(),
+        whatsappNumber: booking.whatsappNumber?.trim() || undefined,
         email: booking.email ? booking.email.trim().toLowerCase() : undefined,
         source: 'gaming_booking',
         sources: ['gaming_booking'],
@@ -6301,21 +6556,51 @@ class DatabaseService {
       const updatePayload: any = {
         sources: Array.from(sourcesSet),
       };
-      if (!player.email && booking.email) {
-        updatePayload.email = booking.email.trim().toLowerCase();
+
+      if (options?.updatePermanentProfile) {
+        if (booking.customerName && booking.customerName.trim()) {
+          updatePayload.name = booking.customerName.trim();
+        }
+        if (booking.phone && this.normalizePhone(booking.phone).length >= 10) {
+          updatePayload.phone = booking.phone.trim();
+        }
+        if (booking.whatsappNumber !== undefined) {
+          updatePayload.whatsappNumber = booking.whatsappNumber.trim() || undefined;
+        }
+        if (booking.email !== undefined) {
+          updatePayload.email = booking.email ? booking.email.trim().toLowerCase() : undefined;
+        }
+      } else if (!matchedExplicitSelection) {
+        // Fill missing metadata only when not an intentional booking-only override on an explicitly selected player
+        if (!player.email && booking.email) {
+          updatePayload.email = booking.email.trim().toLowerCase();
+        }
+        if (!player.whatsappNumber && booking.whatsappNumber) {
+          updatePayload.whatsappNumber = booking.whatsappNumber.trim();
+        }
       }
-      await this.updatePlayer(player.id, updatePayload);
+
+      const updated = await this.updatePlayer(player.id, updatePayload);
+      if (updated) player = updated;
     }
 
-    // Attach playerId to booking
+    // Attach playerId, playerMongoId, and gioId to booking
     if (player) {
+      const mongoIdStr = (player as any)._id ? String((player as any)._id) : undefined;
       booking.playerId = player.id;
+      booking.playerMongoId = mongoIdStr;
+      booking.gioId = player.gioId;
       if (this.isMongoConnected && this.db) {
-        await this.db.collection<Booking>('bookings').updateOne({ id: booking.id }, { $set: { playerId: player.id } });
+        await this.db.collection<Booking>('bookings').updateOne(
+          { id: booking.id },
+          { $set: { playerId: player.id, playerMongoId: mongoIdStr, gioId: player.gioId } }
+        );
       } else {
         const idx = this.fileBookings.findIndex((b) => b.id === booking.id);
         if (idx !== -1) {
           this.fileBookings[idx].playerId = player.id;
+          this.fileBookings[idx].playerMongoId = mongoIdStr;
+          this.fileBookings[idx].gioId = player.gioId;
         } else {
           this.fileBookings.push(booking);
         }
@@ -7103,13 +7388,23 @@ class DatabaseService {
         }
 
         if (existingPlayer) {
-          if (b.playerId !== existingPlayer.id) {
+          const mongoIdStr = (existingPlayer as any)._id ? String((existingPlayer as any)._id) : undefined;
+          if (b.playerId !== existingPlayer.id || b.gioId !== existingPlayer.gioId) {
             b.playerId = existingPlayer.id;
+            b.playerMongoId = mongoIdStr;
+            b.gioId = existingPlayer.gioId;
             if (this.isMongoConnected && this.db) {
-              await this.db.collection('bookings').updateOne({ id: b.id }, { $set: { playerId: existingPlayer.id } });
+              await this.db.collection('bookings').updateOne(
+                { id: b.id },
+                { $set: { playerId: existingPlayer.id, playerMongoId: mongoIdStr, gioId: existingPlayer.gioId } }
+              );
             } else {
               const idx = this.fileBookings.findIndex((item) => item.id === b.id);
-              if (idx !== -1) this.fileBookings[idx].playerId = existingPlayer.id;
+              if (idx !== -1) {
+                this.fileBookings[idx].playerId = existingPlayer.id;
+                this.fileBookings[idx].playerMongoId = mongoIdStr;
+                this.fileBookings[idx].gioId = existingPlayer.gioId;
+              }
             }
           }
           const sourcesSet = new Set(existingPlayer.sources || (existingPlayer.source ? [existingPlayer.source] : ['player_registration']));
@@ -7144,12 +7439,22 @@ class DatabaseService {
               lastActivityDate: b.updatedAt || b.createdAt || new Date().toISOString(),
             },
           });
+          const newMongoIdStr = (newPlayer as any)._id ? String((newPlayer as any)._id) : undefined;
           b.playerId = newPlayer.id;
+          b.playerMongoId = newMongoIdStr;
+          b.gioId = newPlayer.gioId;
           if (this.isMongoConnected && this.db) {
-            await this.db.collection('bookings').updateOne({ id: b.id }, { $set: { playerId: newPlayer.id } });
+            await this.db.collection('bookings').updateOne(
+              { id: b.id },
+              { $set: { playerId: newPlayer.id, playerMongoId: newMongoIdStr, gioId: newPlayer.gioId } }
+            );
           } else {
             const idx = this.fileBookings.findIndex((item) => item.id === b.id);
-            if (idx !== -1) this.fileBookings[idx].playerId = newPlayer.id;
+            if (idx !== -1) {
+              this.fileBookings[idx].playerId = newPlayer.id;
+              this.fileBookings[idx].playerMongoId = newMongoIdStr;
+              this.fileBookings[idx].gioId = newPlayer.gioId;
+            }
           }
           bookingsCreatedProfiles++;
           affectedPlayerIds.add(newPlayer.id);
@@ -7194,13 +7499,23 @@ class DatabaseService {
         }
 
         if (existingPlayer) {
-          if (r.playerId !== existingPlayer.id) {
+          const mongoIdStr = (existingPlayer as any)._id ? String((existingPlayer as any)._id) : undefined;
+          if (r.playerId !== existingPlayer.id || r.gioId !== existingPlayer.gioId) {
             r.playerId = existingPlayer.id;
+            r.playerMongoId = mongoIdStr;
+            r.gioId = existingPlayer.gioId;
             if (this.isMongoConnected && this.db) {
-              await this.db.collection('tournament_registrations').updateOne({ id: r.id }, { $set: { playerId: existingPlayer.id } });
+              await this.db.collection('tournament_registrations').updateOne(
+                { id: r.id },
+                { $set: { playerId: existingPlayer.id, playerMongoId: mongoIdStr, gioId: existingPlayer.gioId } }
+              );
             } else {
               const idx = this.fileRegistrations.findIndex((item) => item.id === r.id);
-              if (idx !== -1) this.fileRegistrations[idx].playerId = existingPlayer.id;
+              if (idx !== -1) {
+                this.fileRegistrations[idx].playerId = existingPlayer.id;
+                this.fileRegistrations[idx].playerMongoId = mongoIdStr;
+                this.fileRegistrations[idx].gioId = existingPlayer.gioId;
+              }
             }
           }
           const sourcesSet = new Set(existingPlayer.sources || (existingPlayer.source ? [existingPlayer.source] : ['player_registration']));
@@ -7240,12 +7555,22 @@ class DatabaseService {
               lastActivityDate: r.updatedAt || r.createdAt || new Date().toISOString(),
             },
           });
+          const newMongoIdStr = (newPlayer as any)._id ? String((newPlayer as any)._id) : undefined;
           r.playerId = newPlayer.id;
+          r.playerMongoId = newMongoIdStr;
+          r.gioId = newPlayer.gioId;
           if (this.isMongoConnected && this.db) {
-            await this.db.collection('tournament_registrations').updateOne({ id: r.id }, { $set: { playerId: newPlayer.id } });
+            await this.db.collection('tournament_registrations').updateOne(
+              { id: r.id },
+              { $set: { playerId: newPlayer.id, playerMongoId: newMongoIdStr, gioId: newPlayer.gioId } }
+            );
           } else {
             const idx = this.fileRegistrations.findIndex((item) => item.id === r.id);
-            if (idx !== -1) this.fileRegistrations[idx].playerId = newPlayer.id;
+            if (idx !== -1) {
+              this.fileRegistrations[idx].playerId = newPlayer.id;
+              this.fileRegistrations[idx].playerMongoId = newMongoIdStr;
+              this.fileRegistrations[idx].gioId = newPlayer.gioId;
+            }
           }
           tournamentsCreatedProfiles++;
           affectedPlayerIds.add(newPlayer.id);
@@ -7315,8 +7640,10 @@ class DatabaseService {
         let needsSave = false;
         const updates: any = {};
         if (!p.gioId) {
-          updates.gioId = await this.generateUniqueGioId();
+          updates.gioId = await this.generateUniqueGioId(p.name);
+          updates.normalizedGioId = normalizeGioId(updates.gioId);
           p.gioId = updates.gioId;
+          p.normalizedGioId = updates.normalizedGioId;
           needsSave = true;
         }
         if (!p.referralCode) {
@@ -7325,7 +7652,15 @@ class DatabaseService {
           needsSave = true;
         }
         if (needsSave) {
-          await this.updatePlayer(p.id, updates);
+          if (this.isMongoConnected && this.db) {
+            await this.db.collection<Player>('players').updateOne({ id: p.id }, { $set: updates });
+          } else {
+            const idx = this.filePlayers.findIndex((fp) => fp.id === p.id);
+            if (idx !== -1) {
+              this.filePlayers[idx] = { ...this.filePlayers[idx], ...updates };
+              this.savePlayersToFile();
+            }
+          }
         }
       }
     }
@@ -7407,10 +7742,14 @@ class DatabaseService {
 
     if (gaming) {
       const resource = await this.getResourceById(gaming.resourceId);
+      const linkedPlayer = !gaming.gioId && gaming.playerId ? await this.getPlayerById(gaming.playerId) : null;
       return {
         id: gaming.id,
         bookingType: 'gaming',
         guestCode: gaming.guestCode,
+        playerId: gaming.playerId || linkedPlayer?.id,
+        playerMongoId: gaming.playerMongoId,
+        gioId: gaming.gioId || linkedPlayer?.gioId,
         customerName: gaming.customerName,
         guestName: gaming.customerName,
         phone: gaming.phone,
@@ -7450,10 +7789,13 @@ class DatabaseService {
     }
 
     if (dining) {
+      const linkedPlayer = !dining.gioId && dining.playerId ? await this.getPlayerById(dining.playerId) : null;
       return {
         id: dining.id,
         bookingType: 'dining',
         guestCode: dining.guestCode,
+        playerId: dining.playerId || linkedPlayer?.id,
+        gioId: dining.gioId || linkedPlayer?.gioId,
         customerName: dining.customerName,
         guestName: dining.customerName,
         phone: dining.phone,
@@ -7489,10 +7831,13 @@ class DatabaseService {
     }
 
     if (eventRes) {
+      const linkedPlayer = !eventRes.gioId && eventRes.playerId ? await this.getPlayerById(eventRes.playerId) : null;
       return {
         id: eventRes.id,
         bookingType: 'event',
         guestCode: eventRes.guestCode,
+        playerId: eventRes.playerId || linkedPlayer?.id,
+        gioId: eventRes.gioId || linkedPlayer?.gioId,
         customerName: eventRes.customerName,
         guestName: eventRes.customerName,
         phone: eventRes.phone,
@@ -7528,10 +7873,14 @@ class DatabaseService {
     }
 
     if (tourney) {
+      const linkedPlayer = !tourney.gioId && tourney.playerId ? await this.getPlayerById(tourney.playerId) : null;
       return {
         id: tourney.id,
         bookingType: 'tournament',
         guestCode: tourney.guestCode,
+        playerId: tourney.playerId || linkedPlayer?.id,
+        playerMongoId: tourney.playerMongoId,
+        gioId: tourney.gioId || linkedPlayer?.gioId,
         customerName: tourney.participantName,
         guestName: tourney.participantName,
         participantName: tourney.participantName,
@@ -9259,6 +9608,13 @@ class DatabaseService {
         }
         this.fileBookings.unshift(newBooking);
         this.saveBookingsToFile();
+
+        // Automatically link/create CRM player profile and attach playerId/playerMongoId/gioId
+        try {
+          await this.linkPlayerToBooking(newBooking);
+        } catch (crmErr) {
+          console.warn('Non-fatal: Failed to link player to recurring booking:', crmErr);
+        }
 
         generated.push(newBooking);
 

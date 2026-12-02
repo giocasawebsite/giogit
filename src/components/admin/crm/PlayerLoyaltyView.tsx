@@ -154,7 +154,7 @@ export const PlayerLoyaltyView: React.FC<PlayerLoyaltyViewProps> = ({ passcode }
                         minute: '2-digit',
                       })}
                     </td>
-                    <td className="py-3 px-3 font-bold text-brand-blue">{tx.playerId}</td>
+                    <td className="py-3 px-3 font-bold text-brand-blue">{tx.gioId || tx.playerId}</td>
                     <td className="py-3 px-3 uppercase text-brand-pink font-semibold">
                       {tx.type}
                     </td>

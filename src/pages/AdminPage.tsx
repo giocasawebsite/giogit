@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
-import { PageRoute, RouteParams } from '../types';
+import { PageRoute, RouteParams, AdminPlayerSuggestion } from '../types';
 import { bookingApi, AdminOverviewData, Booking, GamingResource, TimeSlot } from '../services/bookingApi';
+import { playerCrmApi } from '../services/playerCrmApi';
 import { adminAuthService } from '../services/adminAuthService';
 import { AdminTournamentsManager } from '../components/admin/AdminTournamentsManager';
 import { AdminHallOfFameManager } from '../components/admin/AdminHallOfFameManager';
@@ -26,6 +27,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   RefreshCw,
+  User,
   Users,
   Clock,
   Layers,
@@ -35,6 +37,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   XCircle,
+  X,
   Plus,
   Search,
   Filter,
@@ -255,6 +258,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const [manualForm, setManualForm] = useState({
     customerName: '',
     phone: '',
+    whatsappNumber: '',
+    email: '',
     resourceId: '',
     date: new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }),
     startTime: '14:00',
@@ -264,6 +269,11 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     paymentStatus: 'unpaid' as 'paid' | 'unpaid' | 'pending',
     notes: 'Walk-in guest',
   });
+  const [selectedManualPlayer, setSelectedManualPlayer] = useState<AdminPlayerSuggestion | null>(null);
+  const [manualPlayerSuggestions, setManualPlayerSuggestions] = useState<AdminPlayerSuggestion[]>([]);
+  const [manualPlayerSearchLoading, setManualPlayerSearchLoading] = useState<boolean>(false);
+  const [manualPlayerDropdownOpen, setManualPlayerDropdownOpen] = useState<boolean>(false);
+  const [manualProfileUpdateMode, setManualProfileUpdateMode] = useState<'booking_only' | 'update_crm'>('booking_only');
   const [manualDiscountType, setManualDiscountType] = useState<'percentage' | 'fixed' | 'none'>('none');
   const [manualDiscountValue, setManualDiscountValue] = useState<number>(0);
   const [manualDiscountReason, setManualDiscountReason] = useState<string>('');
@@ -506,6 +516,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     setManualForm({
       customerName: '',
       phone: '',
+      whatsappNumber: '',
+      email: '',
       resourceId: targetStation.id,
       date: targetDate,
       startTime: slotStartTime,
@@ -515,6 +527,10 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       paymentStatus: 'unpaid',
       notes: `Manual booking via Station Inspector (${slotStartTime} slot)`,
     });
+    setSelectedManualPlayer(null);
+    setManualPlayerSuggestions([]);
+    setManualPlayerDropdownOpen(false);
+    setManualProfileUpdateMode('booking_only');
     setManualDiscountType('none');
     setManualDiscountValue(0);
     setManualDiscountReason('');
@@ -531,6 +547,10 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const handleCancelManualBooking = () => {
     setShowManualModal(false);
     setManualError(null);
+    setSelectedManualPlayer(null);
+    setManualPlayerSuggestions([]);
+    setManualPlayerDropdownOpen(false);
+    setManualProfileUpdateMode('booking_only');
     if (returnToStationDetail) {
       const { station, resource, date } = returnToStationDetail;
       setSelectedStationDetail({ station, resource });
@@ -1235,6 +1255,68 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     }
   };
 
+  // Debounced player CRM autocomplete query while typing in Manual Booking modal
+  useEffect(() => {
+    if (!showManualModal || selectedManualPlayer) {
+      return;
+    }
+
+    const q = manualForm.customerName.trim();
+    if (!q || !manualPlayerDropdownOpen) {
+      setManualPlayerSuggestions([]);
+      setManualPlayerSearchLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setManualPlayerSearchLoading(true);
+
+    const timer = setTimeout(async () => {
+      try {
+        const results = await playerCrmApi.searchPlayersAutocomplete(passcode, q, 10, controller.signal);
+        setManualPlayerSuggestions(results);
+      } catch (err: any) {
+        if (err?.name !== 'AbortError') {
+          setManualPlayerSuggestions([]);
+        }
+      } finally {
+        setManualPlayerSearchLoading(false);
+      }
+    }, 220);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [showManualModal, selectedManualPlayer, manualForm.customerName, manualPlayerDropdownOpen, passcode]);
+
+  const handleSelectManualPlayer = (player: AdminPlayerSuggestion) => {
+    setSelectedManualPlayer(player);
+    setManualForm((prev) => ({
+      ...prev,
+      customerName: player.name,
+      phone: player.phone || '',
+      whatsappNumber: player.whatsappNumber || '',
+      email: player.email || '',
+    }));
+    setManualPlayerDropdownOpen(false);
+    setManualPlayerSuggestions([]);
+    setManualProfileUpdateMode('booking_only');
+  };
+
+  const handleClearManualPlayer = () => {
+    setSelectedManualPlayer(null);
+    setManualProfileUpdateMode('booking_only');
+    setManualForm((prev) => ({
+      ...prev,
+      customerName: '',
+      phone: '',
+      whatsappNumber: '',
+      email: '',
+    }));
+    setManualPlayerSuggestions([]);
+  };
+
   // Submit Manual Booking (Requirement 2: Start Time and End Time)
   const handleCreateManualBooking = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1269,6 +1351,12 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     try {
       await bookingApi.createManualBooking(passcode, {
         ...manualForm,
+        whatsappNumber: manualForm.whatsappNumber?.trim() || undefined,
+        email: manualForm.email?.trim() || undefined,
+        selectedPlayerId: selectedManualPlayer?.playerId,
+        selectedPlayerMongoId: selectedManualPlayer?.mongoObjectId,
+        selectedPlayerGioId: selectedManualPlayer?.gioId,
+        updatePermanentProfile: selectedManualPlayer ? manualProfileUpdateMode === 'update_crm' : false,
         durationMinutes: duration,
         originalPrice: price,
         totalAmount: finalPayable,
@@ -1301,6 +1389,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       setManualForm({
         customerName: '',
         phone: '',
+        whatsappNumber: '',
+        email: '',
         resourceId: resources[0]?.id || '',
         date: new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }),
         startTime: '14:00',
@@ -1310,6 +1400,10 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         paymentStatus: 'unpaid',
         notes: 'Walk-in guest',
       });
+      setSelectedManualPlayer(null);
+      setManualPlayerSuggestions([]);
+      setManualPlayerDropdownOpen(false);
+      setManualProfileUpdateMode('booking_only');
       setManualDiscountType('none');
       setManualDiscountValue(0);
       setManualDiscountReason('');
@@ -1335,7 +1429,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       return (
         b.customerName.toLowerCase().includes(q) ||
         b.phone.includes(q) ||
-        b.id.toLowerCase().includes(q)
+        b.id.toLowerCase().includes(q) ||
+        (b.gioId && b.gioId.toLowerCase().includes(q))
       );
     }
     return true;
@@ -1680,6 +1775,10 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
             <button
               onClick={() => {
+                setSelectedManualPlayer(null);
+                setManualPlayerSuggestions([]);
+                setManualPlayerDropdownOpen(false);
+                setManualProfileUpdateMode('booking_only');
                 if (resources.length > 0 && !manualForm.resourceId) {
                   setManualForm((prev) => ({ ...prev, resourceId: resources[0].id }));
                 }
@@ -2462,7 +2561,14 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                           <td className="p-3.5">
                             <span className="font-bold text-brand-gold">{b.id}</span>
                             <span className="font-sans font-semibold text-brand-cream block">{b.customerName}</span>
-                            <span className="text-[10px] text-brand-subtle">{b.phone}</span>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-[10px] text-brand-subtle">{b.phone}</span>
+                              {b.gioId && (
+                                <span className="px-1.5 py-0.2 rounded bg-brand-blue/15 border border-brand-blue/30 text-[10px] font-mono text-brand-blue font-semibold">
+                                  {b.gioId}
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="p-3.5">
                             <span className="font-sans font-medium text-brand-cream">{b.resourceName}</span>
@@ -2739,42 +2845,217 @@ export const AdminPage: React.FC<AdminPageProps> = ({
               )}
 
               <form onSubmit={handleCreateManualBooking} className="space-y-3.5 text-xs">
-                <div>
-                  <label className="text-brand-subtle block mb-1">Customer Full Name *</label>
-                  <input
-                    type="text"
-                    required
-                    value={manualForm.customerName}
-                    onChange={(e) => setManualForm({ ...manualForm, customerName: e.target.value })}
-                    className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3.5 py-2.5 text-brand-cream"
-                  />
-                </div>
+                {/* Customer Details + Player CRM Autocomplete */}
+                <div className="space-y-2.5 p-3 rounded-2xl bg-brand-dark/50 border border-brand-border/70">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-mono uppercase tracking-wider text-brand-gold font-bold flex items-center gap-1.5">
+                      <User className="w-3.5 h-3.5" /> Customer Details
+                    </span>
+                    {selectedManualPlayer ? (
+                      <div className="flex items-center gap-1.5">
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-[10px] font-mono text-emerald-300 font-bold">
+                          Linked: {selectedManualPlayer.gioId}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleClearManualPlayer}
+                          className="p-1 rounded-lg bg-brand-surface border border-brand-border hover:border-red-500/50 text-brand-subtle hover:text-red-300 transition-colors"
+                          title="Clear selected CRM player"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    ) : (
+                      <span className="text-[10px] text-brand-subtle font-mono">
+                        Type name, initials, phone, or GC- ID
+                      </span>
+                    )}
+                  </div>
 
-                <div className="grid grid-cols-2 gap-3">
+                  <div className="relative">
+                    <label className="text-brand-subtle block mb-1">
+                      Player / Customer Full Name *
+                    </label>
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-brand-subtle absolute left-3.5 top-3 pointer-events-none" />
+                      <input
+                        type="text"
+                        required
+                        autoComplete="off"
+                        placeholder={selectedManualPlayer ? 'Customer full name' : 'Search CRM player (e.g. Sahil, SM, 9876..., GC-Sahil001)'}
+                        value={manualForm.customerName}
+                        onFocus={() => {
+                          if (!selectedManualPlayer && manualForm.customerName.trim()) {
+                            setManualPlayerDropdownOpen(true);
+                          }
+                        }}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setManualForm((prev) => ({ ...prev, customerName: val }));
+                          if (!selectedManualPlayer) {
+                            setManualPlayerDropdownOpen(Boolean(val.trim()));
+                          }
+                        }}
+                        className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl pl-9 pr-9 py-2.5 text-brand-cream focus:outline-none focus:border-brand-gold"
+                      />
+                      {manualPlayerSearchLoading && !selectedManualPlayer && (
+                        <RefreshCw className="w-3.5 h-3.5 text-brand-gold animate-spin absolute right-3 top-3" />
+                      )}
+                      {selectedManualPlayer && (
+                        <CheckCircle2 className="w-4 h-4 text-emerald-400 absolute right-3 top-2.5" />
+                      )}
+                    </div>
+
+                    {/* Autocomplete Suggestions Dropdown */}
+                    {!selectedManualPlayer && manualPlayerDropdownOpen && manualForm.customerName.trim().length >= 1 && (
+                      <div className="absolute z-30 left-0 right-0 mt-1.5 rounded-xl bg-brand-surface border border-brand-border shadow-2xl overflow-hidden max-h-60 overflow-y-auto">
+                        {manualPlayerSearchLoading ? (
+                          <div className="px-3.5 py-3 text-[11px] font-mono text-brand-subtle flex items-center gap-2">
+                            <RefreshCw className="w-3.5 h-3.5 animate-spin text-brand-gold" />
+                            <span>Searching GioCasa players...</span>
+                          </div>
+                        ) : manualPlayerSuggestions.length > 0 ? (
+                          <div className="divide-y divide-brand-border/50">
+                            {manualPlayerSuggestions.map((s) => (
+                              <button
+                                key={s.playerId}
+                                type="button"
+                                onClick={() => handleSelectManualPlayer(s)}
+                                className="w-full text-left px-3.5 py-2.5 hover:bg-brand-surfaceElevated transition-colors flex items-start justify-between gap-2"
+                              >
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="font-semibold text-brand-cream text-xs">{s.name}</span>
+                                    <span className="px-1.5 py-0.2 rounded bg-brand-blue/15 border border-brand-blue/30 text-[10px] font-mono font-bold text-brand-blue">
+                                      {s.gioId}
+                                    </span>
+                                    {s.gamerTag && (
+                                      <span className="text-[10px] text-brand-subtle font-mono">@{s.gamerTag}</span>
+                                    )}
+                                  </div>
+                                  <div className="text-[11px] font-mono text-brand-subtle mt-0.5 flex items-center gap-2 flex-wrap">
+                                    <span>Tel: {s.phone}</span>
+                                    {s.whatsappNumber && s.whatsappNumber !== s.phone && (
+                                      <span>• WA: {s.whatsappNumber}</span>
+                                    )}
+                                    {s.email && <span className="truncate max-w-[160px]">• {s.email}</span>}
+                                  </div>
+                                </div>
+                                <div className="text-right shrink-0 font-mono text-[10px] text-brand-gold">
+                                  <div>{s.bookingsCount || 0} visits</div>
+                                  <div className="text-brand-subtle">{s.loyaltyPoints || 0} pts</div>
+                                </div>
+                              </button>
+                            ))}
+                            <button
+                              type="button"
+                              onClick={() => setManualPlayerDropdownOpen(false)}
+                              className="w-full px-3.5 py-1.5 text-[10px] font-mono text-brand-subtle hover:text-brand-cream bg-brand-dark/50 text-center"
+                            >
+                              Create as a new player instead
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="px-3.5 py-2.5 text-[11px] text-brand-subtle flex items-center justify-between gap-2">
+                            <span>
+                              No player found — saving will create a new CRM profile (<strong className="font-mono text-brand-gold">GC-FirstName###</strong>)
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setManualPlayerDropdownOpen(false)}
+                              className="text-[10px] font-mono text-brand-gold underline shrink-0"
+                            >
+                              Hide
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="text-brand-subtle block mb-1">Phone Number *</label>
+                      <input
+                        type="tel"
+                        required
+                        value={manualForm.phone}
+                        onChange={(e) => setManualForm({ ...manualForm, phone: e.target.value })}
+                        className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3.5 py-2.5 text-brand-cream font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-brand-subtle block mb-1">WhatsApp / Alt Phone (Optional)</label>
+                      <input
+                        type="tel"
+                        placeholder="Optional WhatsApp number"
+                        value={manualForm.whatsappNumber}
+                        onChange={(e) => setManualForm({ ...manualForm, whatsappNumber: e.target.value })}
+                        className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3.5 py-2.5 text-brand-cream font-mono"
+                      />
+                    </div>
+                  </div>
+
                   <div>
-                    <label className="text-brand-subtle block mb-1">Phone Number *</label>
+                    <label className="text-brand-subtle block mb-1">Email Address (Optional)</label>
                     <input
-                      type="tel"
-                      required
-                      value={manualForm.phone}
-                      onChange={(e) => setManualForm({ ...manualForm, phone: e.target.value })}
-                      className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3.5 py-2.5 text-brand-cream font-mono"
+                      type="email"
+                      placeholder="player@example.com"
+                      value={manualForm.email}
+                      onChange={(e) => setManualForm({ ...manualForm, email: e.target.value })}
+                      className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3.5 py-2 text-brand-cream"
                     />
                   </div>
-                  <div>
-                    <label className="text-brand-subtle block mb-1">Resource Station *</label>
-                    <select
-                      value={manualForm.resourceId}
-                      onChange={(e) => setManualForm({ ...manualForm, resourceId: e.target.value })}
-                      className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3.5 py-2.5 text-brand-cream"
-                    >
-                      {resources.map((r) => (
-                        <option key={r.id} value={r.id}>
-                          {r.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+
+                  {/* Safe Booking-Only vs Permanent CRM Profile Update choice when an existing player's details are modified */}
+                  {selectedManualPlayer &&
+                    (manualForm.customerName.trim() !== (selectedManualPlayer.name || '').trim() ||
+                      manualForm.phone.trim() !== (selectedManualPlayer.phone || '').trim() ||
+                      manualForm.whatsappNumber.trim() !== (selectedManualPlayer.whatsappNumber || '').trim() ||
+                      manualForm.email.trim() !== (selectedManualPlayer.email || '').trim()) && (
+                    <div className="p-2.5 rounded-xl bg-amber-950/30 border border-amber-500/40 space-y-1.5">
+                      <div className="text-[11px] font-semibold text-amber-300">
+                        You changed details for linked player {selectedManualPlayer.gioId}. How should we apply this?
+                      </div>
+                      <div className="flex flex-col sm:flex-row gap-2 text-[11px]">
+                        <label className="flex items-center gap-1.5 cursor-pointer text-brand-cream">
+                          <input
+                            type="radio"
+                            name="manualProfileUpdateMode"
+                            checked={manualProfileUpdateMode === 'booking_only'}
+                            onChange={() => setManualProfileUpdateMode('booking_only')}
+                            className="accent-brand-gold"
+                          />
+                          <span>For this booking only (Keep CRM unchanged)</span>
+                        </label>
+                        <label className="flex items-center gap-1.5 cursor-pointer text-amber-200">
+                          <input
+                            type="radio"
+                            name="manualProfileUpdateMode"
+                            checked={manualProfileUpdateMode === 'update_crm'}
+                            onChange={() => setManualProfileUpdateMode('update_crm')}
+                            className="accent-amber-400"
+                          />
+                          <span>Also update permanent CRM profile</span>
+                        </label>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <label className="text-brand-subtle block mb-1">Resource Station *</label>
+                  <select
+                    value={manualForm.resourceId}
+                    onChange={(e) => setManualForm({ ...manualForm, resourceId: e.target.value })}
+                    className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-3.5 py-2.5 text-brand-cream"
+                  >
+                    {resources.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name}
+                      </option>
+                    ))}
+                  </select>
                 </div>
 
                 {/* Timing Selectors: Start Time, End Time & Live Calculation (Requirement 2) */}
@@ -3020,6 +3301,11 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                     <span className="font-serif font-bold text-base text-brand-cream">
                       {b.customerName}
                     </span>
+                    {b.gioId && (
+                      <span className="px-2 py-0.5 rounded-full bg-brand-blue/15 border border-brand-blue/30 text-[10px] font-mono font-bold text-brand-blue">
+                        {b.gioId}
+                      </span>
+                    )}
                     <span className="font-mono text-xs text-brand-gold font-semibold">
                       #{b.id}
                     </span>

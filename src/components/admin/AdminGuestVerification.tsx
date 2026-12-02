@@ -439,6 +439,11 @@ export const AdminGuestVerification: React.FC<AdminGuestVerificationProps> = ({
                   <h3 className="font-serif text-2xl font-bold text-white">
                     {booking.customerName}
                   </h3>
+                  {booking.gioId && (
+                    <span className="px-2 py-0.5 rounded-full bg-brand-blue/15 border border-brand-blue/30 text-[11px] font-mono font-bold text-brand-blue">
+                      {booking.gioId}
+                    </span>
+                  )}
                   {getBookingTypeBadge(booking.bookingType)}
                 </div>
                 <div className="flex items-center gap-3 text-xs text-brand-muted mt-0.5">

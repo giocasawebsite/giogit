@@ -28,11 +28,12 @@ router.get('/export/csv', async (req: Request, res: Response) => {
 
     // CSV header row
     const headers = [
-      'Gio ID',
-      'Player ID',
+      'GioCasa Player ID',
+      'Internal Profile ID',
       'Name',
       'Gamer Tag',
       'Phone',
+      'WhatsApp',
       'Email',
       'Acquisition Sources',
       'Membership Tier',
@@ -63,6 +64,7 @@ router.get('/export/csv', async (req: Request, res: Response) => {
       escapeCsv(p.name),
       escapeCsv(p.gamerTag),
       escapeCsv(p.phone),
+      escapeCsv(p.whatsappNumber || p.phone),
       escapeCsv(p.email || 'Not provided'),
       escapeCsv(p.sources && p.sources.length > 0 ? p.sources.join('; ') : p.source || 'player_registration'),
       escapeCsv(p.membershipTier.toUpperCase()),
@@ -302,6 +304,69 @@ router.post('/automation-events/:id/retry', async (req: Request, res: Response) 
   }
 });
 
+// 4c. GET /api/admin/players/search - Fast autocomplete search for Admin Manual Booking
+router.get('/search', async (req: Request, res: Response) => {
+  try {
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const rawLimit = typeof req.query.limit === 'string' ? parseInt(req.query.limit, 10) : 10;
+    const limit = Number.isFinite(rawLimit) ? Math.min(25, Math.max(1, rawLimit)) : 10;
+
+    if (!q.trim()) {
+      return res.json({ success: true, data: [] });
+    }
+
+    const suggestions = await dbService.searchPlayersAutocomplete(q, limit);
+    return res.json({
+      success: true,
+      data: suggestions,
+    });
+  } catch (err: any) {
+    console.error('Error searching players for autocomplete:', err);
+    return res.status(500).json({ success: false, error: 'Failed to search players.' });
+  }
+});
+
+// 4d. GET /api/admin/players/migration-lookup - Restricted Admin-only lookup by historical pre-migration ID (e.g. GIO-SNFFBP)
+router.get('/migration-lookup', async (req: Request, res: Response) => {
+  try {
+    const oldId = typeof req.query.oldId === 'string' ? req.query.oldId.trim() : '';
+    if (!oldId) {
+      return res.status(400).json({ success: false, error: 'oldId query parameter is required.' });
+    }
+
+    const result = await dbService.adminLookupPlayerByOldId(oldId);
+    if (!result.found || !result.player) {
+      return res.status(404).json({
+        success: false,
+        found: false,
+        error: `No migrated player record found matching legacy ID "${oldId}".`,
+      });
+    }
+
+    return res.json({
+      success: true,
+      found: true,
+      data: {
+        oldGioId: result.oldGioId,
+        currentGioId: result.player.gioId,
+        player: {
+          id: result.player.id,
+          _id: (result.player as any)._id ? String((result.player as any)._id) : undefined,
+          name: result.player.name,
+          gamerTag: result.player.gamerTag,
+          phone: result.player.phone,
+          gioId: result.player.gioId,
+          status: result.player.status,
+        },
+        migratedAt: result.migrationRecord?.migratedAt,
+      },
+    });
+  } catch (err: any) {
+    console.error('Error in migration lookup:', err);
+    return res.status(500).json({ success: false, error: 'Failed to perform legacy ID migration lookup.' });
+  }
+});
+
 // 5. GET /api/admin/players/:id - Full individual profile with timeline
 router.get('/:id', async (req: Request, res: Response) => {
   try {
@@ -323,6 +388,7 @@ router.post('/', async (req: Request, res: Response) => {
       name,
       gamerTag,
       phone,
+      whatsappNumber,
       email,
       favoriteGame,
       favoritePlatform,
@@ -339,6 +405,7 @@ router.post('/', async (req: Request, res: Response) => {
       name,
       gamerTag,
       phone,
+      whatsappNumber,
       email,
       favoriteGame,
       favoritePlatform,

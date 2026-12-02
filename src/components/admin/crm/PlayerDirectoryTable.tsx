@@ -52,6 +52,11 @@ interface PlayerDirectoryTableProps {
   onOpenCreateModal: () => void;
   onExportCsv: () => void;
   onTriggerBackfill: () => void;
+  onMigrationLookup?: (oldId: string) => Promise<{
+    oldGioId: string;
+    currentGioId: string;
+    player: { id: string; name: string; gamerTag: string; phone: string; gioId: string; status: string };
+  }>;
 }
 
 export const PlayerDirectoryTable: React.FC<PlayerDirectoryTableProps> = ({
@@ -79,9 +84,35 @@ export const PlayerDirectoryTable: React.FC<PlayerDirectoryTableProps> = ({
   onOpenCreateModal,
   onExportCsv,
   onTriggerBackfill,
+  onMigrationLookup,
 }) => {
   const [activeMenuPlayerId, setActiveMenuPlayerId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [legacyLookupOpen, setLegacyLookupOpen] = useState(false);
+  const [legacyQuery, setLegacyQuery] = useState('');
+  const [legacyLoading, setLegacyLoading] = useState(false);
+  const [legacyResult, setLegacyResult] = useState<{
+    oldGioId: string;
+    currentGioId: string;
+    player: { id: string; name: string; gamerTag: string; phone: string; gioId: string; status: string };
+  } | null>(null);
+  const [legacyError, setLegacyError] = useState<string | null>(null);
+
+  const handleMigrationLookup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onMigrationLookup || !legacyQuery.trim()) return;
+    setLegacyLoading(true);
+    setLegacyError(null);
+    setLegacyResult(null);
+    try {
+      const data = await onMigrationLookup(legacyQuery.trim());
+      setLegacyResult(data);
+    } catch (err: any) {
+      setLegacyError(err.message || 'No matching migrated player found.');
+    } finally {
+      setLegacyLoading(false);
+    }
+  };
 
   const handleCopyGioId = (id: string) => {
     navigator.clipboard.writeText(id);
@@ -224,7 +255,7 @@ export const PlayerDirectoryTable: React.FC<PlayerDirectoryTableProps> = ({
           <Search className="w-4 h-4 text-brand-subtle absolute left-3.5 top-3" />
           <input
             type="text"
-            placeholder="Search by name, gamer tag, phone, email, tags..."
+            placeholder="Search by name, Player ID (GC-...), gamer tag, phone..."
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
             className="w-full bg-brand-surface border border-brand-border rounded-xl pl-10 pr-4 py-2 text-xs text-white placeholder-brand-subtle focus:outline-none focus:border-brand-pink transition-colors"
@@ -241,6 +272,25 @@ export const PlayerDirectoryTable: React.FC<PlayerDirectoryTableProps> = ({
 
         {/* Global Action Buttons */}
         <div className="flex flex-wrap items-center gap-2.5">
+          {onMigrationLookup && (
+            <button
+              type="button"
+              onClick={() => {
+                setLegacyLookupOpen((v) => !v);
+                setLegacyError(null);
+              }}
+              className={`px-3 py-2 rounded-xl border text-xs font-mono flex items-center gap-1.5 transition-colors ${
+                legacyLookupOpen
+                  ? 'bg-amber-500/15 border-amber-500/50 text-amber-300'
+                  : 'bg-brand-surface border-brand-border hover:border-amber-500/40 text-brand-subtle hover:text-white'
+              }`}
+              title="Admin-only migration lookup: resolve a pre-migration legacy ID (e.g. GIO-SNFFBP) to its new GC- Player ID"
+            >
+              <ShieldAlert className="w-3.5 h-3.5 text-amber-400" />
+              <span>Migration Lookup</span>
+            </button>
+          )}
+
           <button
             onClick={onTriggerBackfill}
             className="px-3.5 py-2 rounded-xl bg-brand-surface border border-brand-border hover:border-brand-blue text-xs font-mono text-brand-subtle hover:text-white flex items-center gap-1.5 transition-colors"
@@ -268,6 +318,61 @@ export const PlayerDirectoryTable: React.FC<PlayerDirectoryTableProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Restricted Admin-Only Legacy Migration Lookup Bar */}
+      {legacyLookupOpen && onMigrationLookup && (
+        <div className="p-3.5 rounded-2xl bg-amber-950/20 border border-amber-500/30 space-y-2.5 text-xs">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <span className="font-mono font-bold text-amber-300 uppercase tracking-wider text-[11px]">
+                Admin-Only Pre-Migration ID Lookup
+              </span>
+              <p className="text-[11px] text-brand-subtle">
+                Resolve an archived legacy ID (e.g. GIO-SNFFBP) to the player&apos;s active canonical GC- ID. Legacy IDs are never shown as active.
+              </p>
+            </div>
+            <form onSubmit={handleMigrationLookup} className="flex items-center gap-2">
+              <input
+                type="text"
+                placeholder="Old ID e.g. GIO-SNFFBP"
+                value={legacyQuery}
+                onChange={(e) => setLegacyQuery(e.target.value.toUpperCase())}
+                className="bg-brand-dark border border-amber-500/40 rounded-lg px-3 py-1.5 text-xs font-mono text-white placeholder-brand-subtle focus:outline-none focus:border-amber-400"
+              />
+              <button
+                type="submit"
+                disabled={legacyLoading || !legacyQuery.trim()}
+                className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-brand-dark font-bold text-xs disabled:opacity-50"
+              >
+                {legacyLoading ? 'Checking...' : 'Find Player'}
+              </button>
+            </form>
+          </div>
+          {legacyError && (
+            <div className="text-red-400 font-mono text-[11px]">{legacyError}</div>
+          )}
+          {legacyResult && (
+            <div className="flex flex-wrap items-center justify-between gap-3 p-2.5 rounded-xl bg-brand-dark/80 border border-brand-border">
+              <div className="space-y-0.5">
+                <div className="font-mono text-[11px] text-brand-subtle">
+                  Legacy <span className="line-through text-brand-muted">{legacyResult.oldGioId}</span>{' '}
+                  ➔ Active ID: <strong className="text-brand-blue">{legacyResult.currentGioId}</strong>
+                </div>
+                <div className="text-xs text-white font-semibold">
+                  {legacyResult.player.name} • {legacyResult.player.phone}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onViewProfile(legacyResult.player.id)}
+                className="px-3 py-1.5 rounded-lg bg-brand-pink hover:bg-brand-pinkHover text-white font-mono text-[11px] font-bold"
+              >
+                Open Active Profile
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Segment Filter Pills */}
       <div className="flex items-center gap-2 overflow-x-auto pb-1 scrollbar-none">

@@ -397,6 +397,7 @@ export const AdminPlayerCRM: React.FC<AdminPlayerCRMProps> = ({
           onOpenCreateModal={() => setCreateModalOpen(true)}
           onExportCsv={handleExportCsv}
           onTriggerBackfill={handleTriggerBackfill}
+          onMigrationLookup={(oldId) => playerCrmApi.migrationLookupByOldId(passcode, oldId)}
         />
       )}
 

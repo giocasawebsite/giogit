@@ -94,12 +94,9 @@ export const PlayerIdLookup: React.FC<PlayerIdLookupProps> = ({
     }
   }, []);
 
-  // Format GIO ID input automatically
+  // Format Player ID input while preserving capitalization (e.g. GC-Sahil001)
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    let val = e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, '');
-    if (val && !val.startsWith('GIO-') && !val.startsWith('GIO') && val.length <= 6) {
-      // Allow raw 6-character code typing or GIO- prefix
-    }
+    const val = e.target.value.replace(/[^a-zA-Z0-9-]/g, '');
     setGioIdInput(val);
     setError(null);
   };
@@ -111,10 +108,7 @@ export const PlayerIdLookup: React.FC<PlayerIdLookupProps> = ({
       return;
     }
 
-    let searchId = gioIdInput.trim().toUpperCase();
-    if (!searchId.startsWith('GIO-') && searchId.length === 6) {
-      searchId = `GIO-${searchId}`;
-    }
+    const searchId = gioIdInput.trim();
 
     setLookupLoading(true);
     setError(null);
@@ -573,10 +567,10 @@ export const PlayerIdLookup: React.FC<PlayerIdLookupProps> = ({
           <div className="relative flex-1 sm:flex-initial">
             <input
               type="text"
-              placeholder="e.g. GIO-7A2B9C"
+              placeholder="e.g. GC-Sahil001"
               value={gioIdInput}
               onChange={handleInputChange}
-              className="w-full sm:w-36 md:w-40 px-3 py-1.5 text-xs font-mono font-bold tracking-wider uppercase rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-800 text-neutral-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#ED249B]"
+              className="w-full sm:w-36 md:w-44 px-3 py-1.5 text-xs font-mono font-bold tracking-wider rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-800 text-neutral-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#ED249B]"
             />
           </div>
           <button

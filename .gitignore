@@ -19,6 +19,7 @@ dist-ssr
 
 # Local server database
 server/data/
+server/backups/
 
 # Editor directories and files
 .vscode/*

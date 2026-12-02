@@ -20,6 +20,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
   const [name, setName] = useState('');
   const [gamerTag, setGamerTag] = useState('');
   const [phone, setPhone] = useState('');
+  const [whatsappNumber, setWhatsappNumber] = useState('');
   const [email, setEmail] = useState('');
   const [favoriteGame, setFavoriteGame] = useState('EA Sports FC 25');
   const [favoritePlatform, setFavoritePlatform] = useState<ResourceCategory | 'other'>('ps5');
@@ -38,6 +39,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       setName(initialData.name || '');
       setGamerTag(initialData.gamerTag || '');
       setPhone(initialData.phone || '');
+      setWhatsappNumber(initialData.whatsappNumber || '');
       setEmail(initialData.email || '');
       setFavoriteGame(initialData.favoriteGame || 'EA Sports FC 25');
       setFavoritePlatform(initialData.favoritePlatform || 'ps5');
@@ -50,6 +52,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
       setName('');
       setGamerTag('');
       setPhone('');
+      setWhatsappNumber('');
       setEmail('');
       setFavoriteGame('EA Sports FC 25');
       setFavoritePlatform('ps5');
@@ -96,6 +99,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
         name: name.trim(),
         gamerTag: gamerTag.trim() || undefined,
         phone: phone.trim(),
+        whatsappNumber: whatsappNumber.trim() || undefined,
         email: email.trim() || undefined,
         favoriteGame: favoriteGame.trim(),
         favoritePlatform,
@@ -130,8 +134,8 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
               </h2>
               <p className="text-xs text-brand-subtle">
                 {mode === 'create'
-                  ? 'Create an official GioCasa customer CRM profile.'
-                  : `ID: ${initialData?.id} • Verified Player Record`}
+                  ? 'A sequential GioCasa Player ID (e.g. GC-Sahil001) will be assigned automatically.'
+                  : `Player ID: ${initialData?.gioId || initialData?.id} • Verified Player Record`}
               </p>
             </div>
           </div>
@@ -184,7 +188,7 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
             {/* Phone Number */}
             <div>
               <label className="block text-xs font-mono uppercase text-brand-subtle mb-1">
-                Mobile Number (WhatsApp) *
+                Mobile Number *
               </label>
               <div className="relative">
                 <Phone className="w-4 h-4 text-brand-subtle absolute left-3.5 top-3" />
@@ -197,6 +201,20 @@ export const PlayerModal: React.FC<PlayerModalProps> = ({
                   className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl pl-10 pr-4 py-2.5 text-sm text-white focus:outline-none focus:border-brand-pink transition-colors font-mono"
                 />
               </div>
+            </div>
+
+            {/* WhatsApp Number */}
+            <div>
+              <label className="block text-xs font-mono uppercase text-brand-subtle mb-1">
+                WhatsApp Number (Optional)
+              </label>
+              <input
+                type="tel"
+                placeholder="Same as mobile if blank"
+                value={whatsappNumber}
+                onChange={(e) => setWhatsappNumber(e.target.value)}
+                className="w-full bg-brand-surfaceElevated border border-brand-border rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-brand-pink transition-colors font-mono"
+              />
             </div>
 
             {/* Email */}

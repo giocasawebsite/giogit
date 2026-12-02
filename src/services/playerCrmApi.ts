@@ -6,17 +6,97 @@ import {
   FollowUpReminder,
   LoyaltyLedgerEntry,
   HistoricalReconciliationReport,
+  AdminPlayerSuggestion,
 } from '../types';
 import { getApiBaseUrl } from './apiConfig';
+import { adminAuthService } from './adminAuthService';
 
 const API_BASE = `${getApiBaseUrl()}/admin/players`;
 
 class PlayerCrmApiClient {
   private getHeaders(passcode: string): HeadersInit {
-    return {
+    const activePasscode = passcode || adminAuthService.getToken() || '';
+    const headers: Record<string, string> = {
       'Content-Type': 'application/json',
-      'x-admin-passcode': passcode,
     };
+    if (activePasscode) {
+      headers['x-admin-passcode'] = activePasscode;
+      headers['Authorization'] = `Bearer ${activePasscode}`;
+    }
+    return headers;
+  }
+
+  private async _authFetch(url: string, passcode: string, options: RequestInit = {}): Promise<Response> {
+    const activeToken = (passcode && passcode !== '__session__' ? passcode : '') || adminAuthService.getToken() || passcode;
+    const headers = new Headers(options.headers || {});
+    if (!headers.has('Content-Type') && options.body) {
+      headers.set('Content-Type', 'application/json');
+    }
+    if (activeToken) {
+      headers.set('x-admin-passcode', activeToken);
+      headers.set('Authorization', `Bearer ${activeToken}`);
+    }
+
+    let res = await fetch(url, { ...options, headers, credentials: 'include' });
+    if (res.status === 401) {
+      try {
+        const refreshed = await adminAuthService.refreshSession();
+        if (refreshed?.token) {
+          headers.set('x-admin-passcode', refreshed.token);
+          headers.set('Authorization', `Bearer ${refreshed.token}`);
+          res = await fetch(url, { ...options, headers, credentials: 'include' });
+        }
+      } catch {
+        // leave 401 response to caller
+      }
+    }
+    return res;
+  }
+
+  async searchPlayersAutocomplete(
+    passcode: string,
+    query: string,
+    limit = 10,
+    signal?: AbortSignal
+  ): Promise<AdminPlayerSuggestion[]> {
+    const q = query.trim();
+    if (!q) return [];
+    const sp = new URLSearchParams();
+    sp.set('q', q);
+    sp.set('limit', String(limit));
+    const res = await this._authFetch(`${API_BASE}/search?${sp.toString()}`, passcode, { signal });
+    const json = await res.json();
+    if (!res.ok || !json.success) {
+      throw new Error(json.error || 'Failed to search players.');
+    }
+    return json.data || [];
+  }
+
+  async migrationLookupByOldId(
+    passcode: string,
+    oldId: string
+  ): Promise<{
+    oldGioId: string;
+    currentGioId: string;
+    player: {
+      id: string;
+      _id?: string;
+      name: string;
+      gamerTag: string;
+      phone: string;
+      gioId: string;
+      status: string;
+    };
+    migratedAt?: string;
+  }> {
+    const sp = new URLSearchParams();
+    sp.set('oldId', oldId.trim());
+    const res = await this._authFetch(`${API_BASE}/migration-lookup?${sp.toString()}`, passcode);
+    const json = await res.json();
+    if (!res.ok || !json.success) {
+      throw new Error(json.error || 'Legacy ID migration record not found.');
+    }
+    return json.data;
   }
 
   async getPlayers(
@@ -42,9 +122,7 @@ class PlayerCrmApiClient {
     const qs = sp.toString();
     const url = qs ? `${API_BASE}?${qs}` : API_BASE;
 
-    const res = await fetch(url, {
-      headers: this.getHeaders(passcode),
-    });
+    const res = await this._authFetch(url, passcode);
 
     const json = await res.json();
     if (!res.ok || !json.success) {
@@ -54,9 +132,7 @@ class PlayerCrmApiClient {
   }
 
   async getPlayerProfile(passcode: string, id: string): Promise<PlayerProfileDetails> {
-    const res = await fetch(`${API_BASE}/${encodeURIComponent(id)}`, {
-      headers: this.getHeaders(passcode),
-    });
+    const res = await this._authFetch(`${API_BASE}/${encodeURIComponent(id)}`, passcode);
 
     const json = await res.json();
     if (!res.ok || !json.success) {
@@ -66,9 +142,8 @@ class PlayerCrmApiClient {
   }
 
   async createPlayer(passcode: string, data: Partial<Player>): Promise<Player> {
-    const res = await fetch(API_BASE, {
+    const res = await this._authFetch(API_BASE, passcode, {
       method: 'POST',
-      headers: this.getHeaders(passcode),
       body: JSON.stringify(data),
     });
 
@@ -80,7 +155,7 @@ class PlayerCrmApiClient {
   }
 
   async updatePlayer(passcode: string, id: string, updates: Partial<Player>): Promise<Player> {
-    const res = await fetch(`${API_BASE}/${encodeURIComponent(id)}`, {
+    const res = await this._authFetch(`${API_BASE}/${encodeURIComponent(id)}`, passcode, {
       method: 'PUT',
       headers: this.getHeaders(passcode),
       body: JSON.stringify(updates),

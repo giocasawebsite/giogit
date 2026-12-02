@@ -73,39 +73,27 @@ router.post('/verify', publicLookupLimiter, async (req: Request, res: Response) 
   }
 });
 
-// 3b. GET & POST /api/players/check-id - Check availability of customer custom Gio ID
+// 3b. GET & POST /api/players/check-id - Legacy custom ID endpoint (now system-generated sequential IDs)
 router.get('/check-id/:gioId', publicLookupLimiter, async (req: Request, res: Response) => {
-  try {
-    const { gioId } = req.params;
-    const result = await dbService.isGioIdAvailable(gioId);
-    return res.json({
-      success: true,
-      available: result.available,
-      gioId: result.normalized || (gioId || '').trim().toUpperCase(),
-      message: result.available ? 'This Gio ID is available!' : (result.error || 'This Gio ID is already taken. Please choose another.'),
-      error: result.available ? undefined : (result.error || 'This Gio ID is already taken. Please choose another.'),
-    });
-  } catch (err: any) {
-    console.error('Error checking Gio ID availability:', err);
-    return res.status(500).json({ success: false, available: false, error: 'Failed to check Gio ID availability.' });
-  }
+  const rawParam = Array.isArray(req.params.gioId) ? req.params.gioId[0] : req.params.gioId;
+  return res.json({
+    success: true,
+    available: false,
+    systemGenerated: true,
+    gioId: (rawParam || '').trim(),
+    message: 'Player IDs are now assigned automatically upon registration in GC-[FirstName][Number] format (e.g. GC-Sahil001).',
+  });
 });
 
 router.post('/check-id', publicLookupLimiter, async (req: Request, res: Response) => {
-  try {
-    const { gioId } = req.body || {};
-    const result = await dbService.isGioIdAvailable(gioId);
-    return res.json({
-      success: true,
-      available: result.available,
-      gioId: result.normalized || (typeof gioId === 'string' ? gioId.trim().toUpperCase() : ''),
-      message: result.available ? 'This Gio ID is available!' : (result.error || 'This Gio ID is already taken. Please choose another.'),
-      error: result.available ? undefined : (result.error || 'This Gio ID is already taken. Please choose another.'),
-    });
-  } catch (err: any) {
-    console.error('Error checking Gio ID availability:', err);
-    return res.status(500).json({ success: false, available: false, error: 'Failed to check Gio ID availability.' });
-  }
+  const raw = req.body?.gioId;
+  return res.json({
+    success: true,
+    available: false,
+    systemGenerated: true,
+    gioId: typeof raw === 'string' ? raw.trim() : '',
+    message: 'Player IDs are now assigned automatically upon registration in GC-[FirstName][Number] format (e.g. GC-Sahil001).',
+  });
 });
 
 // 4. POST /api/players/register - Public customer self-registration / one-time signup with rate limiting
@@ -115,14 +103,12 @@ router.post('/register', playerRegistrationLimiter, async (req: Request, res: Re
       name,
       gamerTag,
       phone,
+      whatsappNumber,
       email,
       favoriteGame,
       favoritePlatform,
       dateOfBirth,
       referredBy,
-      customGioId,
-      gioId,
-      consent,
     } = req.body;
 
     if (!name || !name.trim()) {
@@ -132,91 +118,30 @@ router.post('/register', playerRegistrationLimiter, async (req: Request, res: Re
       return res.status(400).json({ success: false, error: 'Mobile number is required.' });
     }
 
-    // Validate custom Gio ID if provided
-    const requestedCustomId = (customGioId || gioId || '').toString().trim();
-    if (requestedCustomId) {
-      const avail = await dbService.isGioIdAvailable(requestedCustomId);
-      if (!avail.available) {
-        return res.status(avail.error?.includes('already taken') ? 409 : 400).json({
-          success: false,
-          error: avail.error || 'This Gio ID is already taken. Please choose another.',
-        });
-      }
-    }
-
-    const normPhone = dbService.normalizePhone(phone.trim());
-    const existing = normPhone ? await dbService.getPlayerByPhone(normPhone) : null;
-
-    let player: any;
-
-    if (existing) {
-      const sourcesSet = new Set(existing.sources || (existing.source ? [existing.source] : []));
-      sourcesSet.add('player_registration');
-      const tagsSet = new Set(existing.tags || []);
-      tagsSet.add('Online Registration');
-
-      const updated = await dbService.updatePlayer(existing.id, {
-        name: name.trim(),
-        gamerTag: gamerTag?.trim() || existing.gamerTag,
-        email: email?.trim() ? email.trim().toLowerCase() : existing.email,
-        favoriteGame: favoriteGame?.trim() || existing.favoriteGame,
-        favoritePlatform: favoritePlatform || existing.favoritePlatform,
-        dateOfBirth: dateOfBirth || existing.dateOfBirth,
-        sources: Array.from(sourcesSet),
-        tags: Array.from(tagsSet),
-        consent: {
-          whatsappUpdates: consent?.whatsappUpdates ?? existing.consent?.whatsappUpdates ?? true,
-          emailUpdates: consent?.emailUpdates ?? existing.consent?.emailUpdates ?? true,
-        },
-      } as any);
-
-      const recalculated = await dbService.recalculatePlayerStats(existing.id);
-      player = recalculated || updated || existing;
-
-      const verifyResult = await dbService.verifyPlayerIdentity(player.gioId, player.phone.slice(-4));
-
-      return res.status(200).json({
-        success: true,
-        message: `Welcome back to GioCasa! Your profile has been updated. Your Unique Player ID is ${player.gioId}.`,
-        data: {
-          player,
-          token: verifyResult.token,
-        },
-      });
-    }
-
-    player = await dbService.createPlayer({
+    const { isExisting, player } = await dbService.registerOrUpdatePlayerPublic({
       name: name.trim(),
       gamerTag: gamerTag?.trim(),
       phone: phone.trim(),
+      whatsappNumber: whatsappNumber?.trim(),
       email: email?.trim(),
-      gioId: requestedCustomId || undefined,
       favoriteGame: favoriteGame?.trim() || 'EA Sports FC 25',
       favoritePlatform: favoritePlatform || 'ps5',
       dateOfBirth,
       referredBy: referredBy?.trim(),
-      source: 'player_registration',
-      sources: ['player_registration'],
-      identityVerificationStatus: 'verified',
-      tags: ['Online Registration'],
-      consent: {
-        whatsappUpdates: consent?.whatsappUpdates ?? true,
-        emailUpdates: consent?.emailUpdates ?? true,
-      },
     });
 
-    // Reconcile and recalculate stats in case there were prior bookings or tournament registrations
     const recalculated = await dbService.recalculatePlayerStats(player.id);
-    if (recalculated) player = recalculated;
+    const finalPlayer = recalculated || player;
 
-    // Generate immediate verification token for seamless autofill
-    const verifyResult = await dbService.verifyPlayerIdentity(player.gioId, player.phone.slice(-4));
+    const verifyResult = await dbService.verifyPlayerIdentity(finalPlayer.gioId, finalPlayer.phone.slice(-4));
 
-    return res.status(201).json({
+    return res.status(isExisting ? 200 : 201).json({
       success: true,
-      message: `Welcome to GioCasa! Your Unique Player ID is ${player.gioId}.`,
+      message: isExisting
+        ? `Welcome back to GioCasa! Your profile has been updated. Your Unique Player ID is ${finalPlayer.gioId}.`
+        : `Welcome to GioCasa! Your Unique Player ID is ${finalPlayer.gioId}.`,
       data: {
-        player,
+        player: finalPlayer,
         token: verifyResult.token,
       },
     });

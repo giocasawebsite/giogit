@@ -201,6 +201,9 @@ export interface TournamentRegistration {
   auditLogs?: BookingAuditLog[];
   createdAt: string;
   updatedAt: string;
+  playerId?: string;
+  playerMongoId?: string;
+  gioId?: string;
 }
 
 export interface TournamentResultStanding {
@@ -212,6 +215,8 @@ export interface TournamentResultStanding {
   scoreOrRecord?: string;
   photoUrl?: string;
   notes?: string;
+  playerId?: string;
+  gioId?: string;
 }
 
 export interface TournamentResult {
@@ -351,6 +356,9 @@ export interface VerifiedGuestBooking {
   id: string;
   reference: string;
   guestCode: string;
+  playerId?: string;
+  playerMongoId?: string;
+  gioId?: string;
   customerName: string;
   phone: string;
   email?: string;
@@ -659,8 +667,9 @@ export type PlayerAcquisitionSource =
   | 'admin';
 
 export interface Player {
+  _id?: string;
   id: string; // 'ply-xxx'
-  gioId: string; // Permanent Public Unique ID: e.g. 'GIO-7K4P9X' or 'GIOKING23'
+  gioId: string; // Permanent Public Unique ID: e.g. 'GC-Sahil001'
   normalizedGioId?: string; // Uppercase alphanumeric normalized ID
   referralCode: string; // e.g. 'REF-7K4P9X'
   referredBy?: string; // referrer's referralCode or gioId
@@ -671,6 +680,7 @@ export interface Player {
   gamerTag: string;
   phone: string;
   normalizedPhone: string; // 10 digit normalized
+  whatsappNumber?: string;
   email?: string;
   avatarUrl?: string;
   dateOfBirth?: string;
@@ -740,6 +750,23 @@ export interface PlayerQueryParams {
   sortOrder?: 'asc' | 'desc';
   page?: number;
   limit?: number;
+}
+
+export interface AdminPlayerSuggestion {
+  mongoObjectId: string;
+  playerId: string;
+  gioId: string;
+  name: string;
+  phone: string;
+  normalizedPhone: string;
+  whatsappNumber?: string;
+  email?: string;
+  gamerTag: string;
+  membershipTier: MembershipTier;
+  loyaltyPoints: number;
+  bookingsCount: number;
+  favoritePlatform?: string;
+  favoriteGame?: string;
 }
 
 export interface PlayerTimelineEvent {
@@ -840,6 +867,9 @@ export interface Booking {
   source?: 'web' | 'admin' | 'phone';
   createdAt: string;
   playerId?: string;
+  playerMongoId?: string;
+  gioId?: string;
+  whatsappNumber?: string;
   recurringScheduleId?: string;
   isRecurring?: boolean;
   attendanceStatus?: 'scheduled' | 'arrived' | 'not_coming' | 'skipped' | 'cancelled';

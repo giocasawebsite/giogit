@@ -524,6 +524,11 @@ export const AdminTournamentsManager: React.FC<AdminTournamentsManagerProps> = (
 
                     <td className="py-3 px-4">
                       <strong className="text-brand-cream block">{r.participantName}</strong>
+                      {r.gioId && (
+                        <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-brand-blue/15 border border-brand-blue/30 text-[10px] font-mono text-brand-blue font-semibold">
+                          {r.gioId}
+                        </span>
+                      )}
                       {r.teamName && <span className="text-[11px] text-brand-subtle block">Team: {r.teamName}</span>}
                     </td>
 

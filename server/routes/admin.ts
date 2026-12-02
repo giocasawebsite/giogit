@@ -611,11 +611,36 @@ router.post('/bookings', async (req: Request, res: Response) => {
       timestamp: nowIso,
     }] : [];
 
+    let linkedPlayerId: string | undefined = typeof body.selectedPlayerId === 'string' && body.selectedPlayerId.trim()
+      ? body.selectedPlayerId.trim()
+      : (typeof body.playerId === 'string' && body.playerId.trim() ? body.playerId.trim() : undefined);
+    let linkedPlayerMongoId: string | undefined = typeof body.selectedPlayerMongoId === 'string' && body.selectedPlayerMongoId.trim()
+      ? body.selectedPlayerMongoId.trim()
+      : (typeof body.playerMongoId === 'string' && body.playerMongoId.trim() ? body.playerMongoId.trim() : undefined);
+    let linkedPlayerGioId: string | undefined = typeof body.selectedPlayerGioId === 'string' && body.selectedPlayerGioId.trim()
+      ? body.selectedPlayerGioId.trim()
+      : (typeof body.gioId === 'string' && body.gioId.trim() ? body.gioId.trim() : undefined);
+
+    if (linkedPlayerId || linkedPlayerGioId) {
+      const foundPlayer = linkedPlayerId
+        ? await dbService.getPlayerById(linkedPlayerId)
+        : await dbService.getPlayerByGioId(linkedPlayerGioId!);
+      if (foundPlayer) {
+        linkedPlayerId = foundPlayer.id;
+        linkedPlayerMongoId = (foundPlayer as any)._id ? String((foundPlayer as any)._id) : linkedPlayerMongoId;
+        linkedPlayerGioId = foundPlayer.gioId;
+      }
+    }
+
     const booking: Booking = {
       id: generateBookingId(),
       customerName: body.customerName.trim(),
       phone: body.phone.trim(),
+      whatsappNumber: typeof body.whatsappNumber === 'string' && body.whatsappNumber.trim() ? body.whatsappNumber.trim() : undefined,
       email: body.email?.trim(),
+      playerId: linkedPlayerId,
+      playerMongoId: linkedPlayerMongoId,
+      gioId: linkedPlayerGioId,
       resourceId: resource.id,
       resourceName: resource.name,
       category: resource.category,
@@ -643,7 +668,9 @@ router.post('/bookings', async (req: Request, res: Response) => {
       source: 'admin',
     };
 
-    const result = await dbService.createBooking(booking);
+    const result = await dbService.createBooking(booking, {
+      updatePermanentProfile: Boolean(body.updatePermanentProfile),
+    });
     if (!result.success) {
       return res.status(409).json({ success: false, error: result.error });
     }
