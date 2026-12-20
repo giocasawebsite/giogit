@@ -29,9 +29,15 @@ export interface AdminInAppNotification {
   receivedAt: number; // Unix timestamp
   isRead: boolean;
   isDismissed: boolean;
-  navigationTab?: 'stations' | 'reservations' | 'tournaments';
+  navigationTab?: 'stations' | 'reservations' | 'tournaments' | 'recurring';
   navigationId?: string; // Target ID to highlight/open
   navigationSubTab?: string;
+  recurringScheduleId?: string;
+  notificationKind?: string;
+  occurrenceCount?: number;
+  dateRange?: string;
+  scheduleSummary?: string;
+  actionUrl?: string;
 }
 
 const STORAGE_KEYS = {
@@ -158,6 +164,12 @@ class AdminNotificationService {
         // Mark seen IMMEDIATELY in set to prevent duplicate alerts from rapid polling
         this.seenIds.add(normalizedId);
 
+        // Do NOT create individual per-occurrence notifications/banners/chimes for recurring bookings;
+        // backend consolidated recurring schedule notifications cover them directly.
+        if (b.isRecurring || b.recurringScheduleId) {
+          continue;
+        }
+
         // Format duration cleanly
         const durationText = b.durationMinutes >= 60
           ? `${Math.floor(b.durationMinutes / 60)} hr${b.durationMinutes % 60 ? ` ${b.durationMinutes % 60}m` : ''}`
@@ -211,7 +223,7 @@ class AdminNotificationService {
     time: string;
     duration?: string;
     amount?: number;
-    navigationTab: 'stations' | 'reservations' | 'tournaments';
+    navigationTab: 'stations' | 'reservations' | 'tournaments' | 'recurring';
     navigationId: string;
     navigationSubTab?: string;
   }): AdminInAppNotification | null {
@@ -323,10 +335,12 @@ class AdminNotificationService {
       if (data && Array.isArray(data.notifications)) {
         const fetchedNotifs: AdminInAppNotification[] = data.notifications.map((record: any) => {
           const type: AdminNotificationType = record.type || 'booking';
-          let navTab: 'stations' | 'reservations' | 'tournaments' = 'stations';
+          let navTab: 'stations' | 'reservations' | 'tournaments' | 'recurring' = 'stations';
           let navSubTab: string | undefined = undefined;
 
-          if (type === 'dining') {
+          if (record.recurringScheduleId || record.actionUrl?.includes('recurring')) {
+            navTab = 'recurring';
+          } else if (type === 'dining') {
             navTab = 'reservations';
             navSubTab = 'dining';
           } else if (type === 'event') {
@@ -354,8 +368,14 @@ class AdminNotificationService {
             isRead: Boolean(record.isRead),
             isDismissed: false,
             navigationTab: navTab,
-            navigationId: record.referenceId || record.id,
+            navigationId: record.recurringScheduleId || record.referenceId || record.id,
             navigationSubTab: navSubTab,
+            recurringScheduleId: record.recurringScheduleId,
+            notificationKind: record.notificationKind,
+            occurrenceCount: record.occurrenceCount,
+            dateRange: record.dateRange,
+            scheduleSummary: record.scheduleSummary,
+            actionUrl: record.actionUrl,
           };
         });
 

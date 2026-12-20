@@ -101,6 +101,7 @@ export const App: React.FC = () => {
             equipmentId={currentRoute.params.equipmentId || currentRoute.params.resourceId}
             stationId={currentRoute.params.stationId || currentRoute.params.equipmentId || currentRoute.params.resourceId}
             inspectionDate={currentRoute.params.date}
+            targetScheduleId={currentRoute.params.scheduleId}
           />
         );
       case 'tournaments':

@@ -33,6 +33,7 @@ export function parseCurrentRoute(customUrl?: string): ParsedRoute {
   const bookingId = queryParams.get('bookingId') || undefined;
   const ref = queryParams.get('ref') || undefined;
   const type = queryParams.get('type') || undefined;
+  const scheduleId = queryParams.get('scheduleId') || undefined;
   const queryAdminTab = (queryParams.get('adminTab') || queryParams.get('tab') || undefined) as any;
 
   // Normalize path segments: remove leading/trailing slashes
@@ -172,14 +173,14 @@ export function parseCurrentRoute(customUrl?: string): ParsedRoute {
     }
 
     if (sub === 'recurring' || sub === 'regular-customers') {
-      return { page: 'admin', params: { adminTab: 'recurring' } };
+      return { page: 'admin', params: { adminTab: 'recurring', scheduleId } };
     }
 
     if (sub === 'happy-hours' || sub === 'happyhour' || sub === 'discounts') {
       return { page: 'admin', params: { adminTab: 'happy-hours' } };
     }
 
-    return { page: 'admin', params: { adminTab: queryAdminTab || 'overview', bookingId, ref, type, equipmentId, stationId, resourceId, date } };
+    return { page: 'admin', params: { adminTab: queryAdminTab || 'overview', bookingId, ref, type, equipmentId, stationId, resourceId, date, scheduleId } };
   }
 
   // 4. EXISTING CORE PAGES
@@ -224,6 +225,7 @@ export function buildRoutePath(page: PageRoute, params?: RouteParams): string {
       if (params?.equipmentId) q.set('equipmentId', params.equipmentId);
       if (params?.resourceId) q.set('resourceId', params.resourceId);
       if (params?.date) q.set('date', params.date);
+      if (params?.scheduleId) q.set('scheduleId', params.scheduleId);
       const qStr = q.toString() ? `?${q.toString()}` : '';
 
       if (params?.adminTab === 'players') {

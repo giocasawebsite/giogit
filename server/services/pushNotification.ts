@@ -4,7 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { config } from '../config';
 import { dbService } from '../db';
-import { Booking, DiningReservation, EventReservation, PushNotificationPayload } from '../types';
+import { AdminNotificationRecord, Booking, DiningReservation, EventReservation, PushNotificationPayload } from '../types';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -201,6 +201,10 @@ class PushNotificationService {
   }
 
   public async notifyNewBooking(booking: Booking): Promise<void> {
+    // Recurring occurrences generated internally or by scheduler use consolidated schedule notifications
+    if (booking.isRecurring || booking.recurringScheduleId) {
+      return;
+    }
     const timeFormatted = booking.endTime ? `${booking.startTime} – ${booking.endTime}` : (booking.startTime || 'Time Scheduled');
     const resourceName = booking.resourceName || 'Gaming Station';
     const durationText = this.formatDuration(booking.durationMinutes);
@@ -384,6 +388,37 @@ class PushNotificationService {
     } catch (e) {
       console.warn('Failed to save in-app admin notification:', e);
     }
+  }
+
+  public async notifyRecurringScheduleEvent(params: {
+    referenceId: string;
+    scheduleId: string;
+    title: string;
+    customerName: string;
+    details: string;
+    date: string;
+    time: string;
+    amount?: number;
+    status: string;
+    notificationKind: AdminNotificationRecord['notificationKind'];
+    occurrenceCount?: number;
+    dateRange?: string;
+    scheduleSummary?: string;
+    actionUrl?: string;
+  }): Promise<void> {
+    const actionUrl = params.actionUrl || `/#/admin?adminTab=recurring&scheduleId=${encodeURIComponent(params.scheduleId)}`;
+    await this.sendPushNotificationToAll({
+      title: params.title,
+      body: params.details,
+      tag: params.referenceId,
+      data: {
+        url: actionUrl,
+        type: 'recurring',
+        reference: params.referenceId,
+        scheduleId: params.scheduleId,
+        timestamp: Date.now(),
+      },
+    });
   }
 
   public async sendTestNotification(deviceName?: string): Promise<{ sent: number; failed: number; removed: number }> {

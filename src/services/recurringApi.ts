@@ -8,9 +8,11 @@ export interface ScheduleWithBookings extends RecurringCustomerSchedule {
 
 export interface OccurrenceActionResult {
   success: boolean;
+  alreadyCancelled?: boolean;
   message: string;
   data?: {
     booking?: Booking;
+    schedule?: RecurringCustomerSchedule;
   };
 }
 

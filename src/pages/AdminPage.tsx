@@ -80,6 +80,7 @@ interface AdminPageProps {
   equipmentId?: string;
   stationId?: string;
   inspectionDate?: string;
+  targetScheduleId?: string;
 }
 
 export const AdminPage: React.FC<AdminPageProps> = ({
@@ -94,6 +95,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   equipmentId,
   stationId,
   inspectionDate,
+  targetScheduleId,
 }) => {
   // Persistent 30-Day Admin Authentication & Session State
   const [passcode, setPasscode] = useState<string>(() => adminAuthService.getToken());
@@ -668,6 +670,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const [activeTargetType, setActiveTargetType] = useState<string | null>(() => targetType || null);
   const [activeAdminTab, setActiveAdminTab] = useState<string | null>(() => adminTab || null);
   const [activeTournamentId, setActiveTournamentId] = useState<string | null>(() => adminTournamentId || null);
+  const [activeTargetScheduleId, setActiveTargetScheduleId] = useState<string | null>(() => targetScheduleId || null);
 
   useEffect(() => {
     if (targetBookingId) setActiveTargetBookingId(targetBookingId);
@@ -675,7 +678,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     if (targetType) setActiveTargetType(targetType);
     if (adminTab) setActiveAdminTab(adminTab);
     if (adminTournamentId) setActiveTournamentId(adminTournamentId);
-  }, [targetBookingId, targetRef, targetType, adminTab, adminTournamentId]);
+    if (targetScheduleId) setActiveTargetScheduleId(targetScheduleId);
+  }, [targetBookingId, targetRef, targetType, adminTab, adminTournamentId, targetScheduleId]);
 
   // Deep Links & Notification Redirection
   useEffect(() => {
@@ -703,7 +707,13 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
   // Open exact database record from in-app notification banner or panel
   const handleOpenNotificationRecord = (notification: AdminInAppNotification) => {
-    if (notification.type === 'booking') {
+    if (notification.navigationTab === 'recurring' || notification.recurringScheduleId) {
+      setSelectedTab('recurring');
+      const sId = notification.recurringScheduleId || notification.navigationId || notification.mongoId;
+      if (sId) {
+        setActiveTargetScheduleId(sId);
+      }
+    } else if (notification.type === 'booking') {
       setSelectedTab('stations');
       setSearchQuery(notification.mongoId);
       const found = bookings.find(
@@ -786,7 +796,12 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     const handleSwMessage = (e: MessageEvent) => {
       if (e.data?.type === 'GIOCASA_NOTIFICATION_NAVIGATE') {
         const { data } = e.data;
-        if (data?.type === 'booking') {
+        if (data?.type === 'recurring' || data?.scheduleId) {
+          setSelectedTab('recurring');
+          if (data.scheduleId) {
+            setActiveTargetScheduleId(data.scheduleId);
+          }
+        } else if (data?.type === 'booking') {
           const bId = data.bookingId || data.reference;
           if (bId) {
             setSelectedTab('stations');
@@ -2811,6 +2826,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     {selectedTab === 'recurring' && (
       <AdminRecurringCustomers
         passcode={passcode}
+        targetScheduleId={activeTargetScheduleId}
+        onClearTargetSchedule={() => setActiveTargetScheduleId(null)}
       />
     )}
 

@@ -251,10 +251,10 @@ export const AdminNotificationPanel: React.FC<AdminNotificationPanelProps> = ({
                 )}
 
                 {/* Top Row: Type Tag & Time */}
-                <div className="flex items-center gap-2 mb-1.5 pr-4">
+                <div className="flex items-center gap-2 mb-1.5 pr-4 flex-wrap">
                   <span className="inline-flex items-center gap-1 text-[10px] font-mono font-bold uppercase tracking-wider text-[#C85A32]">
                     {getTypeIcon(notif.type)}
-                    <span>{notif.type}</span>
+                    <span>{notif.recurringScheduleId ? 'recurring' : notif.type}</span>
                   </span>
 
                   <span className="text-[10px] font-mono text-[#8C7A6D]">
@@ -262,14 +262,14 @@ export const AdminNotificationPanel: React.FC<AdminNotificationPanelProps> = ({
                   </span>
 
                   <span className="text-[10px] font-mono text-[#8C7A6D]">
-                    • #{notif.mongoId}
+                    • #{notif.recurringScheduleId || notif.mongoId}
                   </span>
                 </div>
 
-                {/* Customer Name & Amount */}
+                {/* Title / Customer Name & Amount */}
                 <div className="flex items-baseline justify-between gap-2 mb-1">
                   <h4 className="font-serif text-sm font-bold text-[#FBF7F0] group-hover:text-[#C85A32] transition-colors truncate">
-                    {notif.customerName}
+                    {notif.recurringScheduleId ? notif.title : notif.customerName}
                   </h4>
                   {notif.amount !== undefined && notif.amount > 0 && (
                     <span className="font-mono text-xs font-bold text-[#A4B476] shrink-0">
@@ -279,7 +279,13 @@ export const AdminNotificationPanel: React.FC<AdminNotificationPanelProps> = ({
                 </div>
 
                 {/* Details */}
-                <p className="text-xs text-[#EADCCF] line-clamp-1 mb-2">
+                <p
+                  className={`text-xs text-[#EADCCF] mb-2 ${
+                    notif.recurringScheduleId || (notif.details && notif.details.includes('\n'))
+                      ? 'whitespace-pre-line leading-relaxed'
+                      : 'line-clamp-1'
+                  }`}
+                >
                   {notif.details}
                 </p>
 

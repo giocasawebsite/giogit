@@ -1,4 +1,4 @@
-import { MongoClient, Db, Collection, ObjectId } from 'mongodb';
+import { MongoClient, Db, Collection, ObjectId, UpdateFilter } from 'mongodb';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -46,6 +46,7 @@ import {
   RecurringCustomerSchedule,
   RecurringScheduleStatus,
   RecurringScheduleOccurrenceAction,
+  RecurringOccurrenceException,
   DayOfWeek,
   AdminPlayerSuggestion,
 } from './types';
@@ -57,7 +58,7 @@ import {
   PLAYER_ID_COUNTER_NAME,
 } from './services/playerIdService';
 import { normalizeWhatsAppNumber, formatReadablePhone, DEFAULT_WHATSAPP_NUMBER, DEFAULT_DISPLAY_PHONE } from './utils/phone';
-import { timeToMinutes, minutesToTime, doIntervalsOverlap, getNowInKolkata, addDaysToDate, getDayOfWeekFromDate, isDateInRange, generateBookingId } from './utils/timezone';
+import { timeToMinutes, minutesToTime, doIntervalsOverlap, getNowInKolkata, addDaysToDate, getDayOfWeekFromDate, isDateInRange, generateBookingId, formatTo12Hour, diffDaysBetweenDates, formatReadableDate, formatDateRangePeriod, formatRecurringScheduleDays } from './utils/timezone';
 import { calculateBookingPrice, HappyHoursSettings, DEFAULT_HAPPY_HOURS_SETTINGS, evaluateHappyHours } from './utils/pricing';
 import { INITIAL_TOURNAMENTS, INITIAL_TOURNAMENT_RESULTS, INITIAL_HALL_OF_FAME } from './initialTournaments';
 import { INITIAL_HERO_SLIDES } from './initialHeroSlides';
@@ -65,7 +66,9 @@ import { INITIAL_WEBSITE_IMAGES } from './initialWebsiteImages';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const DATA_DIR = path.join(__dirname, 'data');
+const DATA_DIR = process.env.GIOCASA_DATA_DIR
+  ? path.resolve(process.env.GIOCASA_DATA_DIR)
+  : path.join(__dirname, 'data');
 
 // 32-character non-ambiguous uppercase alphabet (excludes 0, O, 1, I)
 const GIO_ID_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
@@ -624,6 +627,7 @@ class DatabaseService {
   private isInitializing = true;
   private initError: string | null = null;
   private mutexLock = new Map<string, Promise<any>>();
+  private readonly schedulerOwnerId = `inst_${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
 
   // Fallback in-memory and file store
   private fileBookings: Booking[] = [];
@@ -804,6 +808,8 @@ class DatabaseService {
         console.warn('Error closing MongoDB client:', err);
       }
       this.isMongoConnected = false;
+      this.client = null;
+      this.db = null;
     }
   }
 
@@ -820,6 +826,7 @@ class DatabaseService {
           await bookingsCol.createIndex({ phone: 1 });
           await bookingsCol.createIndex({ status: 1 });
           await bookingsCol.createIndex({ recurringScheduleId: 1 });
+          await bookingsCol.createIndex({ recurringScheduleId: 1, date: 1 });
           await bookingsCol.createIndex({ attendanceStatus: 1 });
           await bookingsCol.createIndex({ playerId: 1 });
           await bookingsCol.createIndex({ playerMongoId: 1 });
@@ -1136,6 +1143,13 @@ class DatabaseService {
           await recCol.createIndex({ phone: 1 });
         })(),
       ]);
+
+      // Reconcile recurring cancellation exceptions and unique occurrence keys before creating unique index
+      try {
+        await this.reconcileRecurringExceptionsAndKeys();
+      } catch (recErr) {
+        console.warn('Warning during recurring reconciliation:', recErr);
+      }
 
       // Auto-backfill existing registrations and bookings into player profiles
       try {
@@ -2408,11 +2422,49 @@ class DatabaseService {
     });
   }
 
-  async updateBooking(id: string, updates: Partial<Booking>): Promise<Booking | null> {
+  async updateBooking(
+    id: string,
+    updates: Partial<Booking>,
+    options: { skipRecurringSideEffects?: boolean } = {}
+  ): Promise<Booking | null> {
     const rawId = (id || '').trim();
     const cleanId = rawId.toUpperCase();
     const existing = await this.getBookingById(rawId);
-    const payload = { ...updates, updatedAt: new Date().toISOString() };
+    const nowIso = new Date().toISOString();
+    const payload: Record<string, any> = { ...updates, updatedAt: nowIso };
+
+    const isRecurringOccurrenceCancel = Boolean(
+      existing?.recurringScheduleId &&
+        !options.skipRecurringSideEffects &&
+        updates.cancellationSource !== 'schedule_paused' &&
+        updates.cancellationSource !== 'schedule_cancelled' &&
+        updates.cancellationSource !== 'schedule_deleted' &&
+        updates.cancellationSource !== 'schedule_updated' &&
+        (updates.status === 'cancelled' ||
+          updates.attendanceStatus === 'not_coming' ||
+          updates.attendanceStatus === 'skipped' ||
+          updates.attendanceStatus === 'cancelled')
+    );
+
+    if (isRecurringOccurrenceCancel && existing?.recurringScheduleId) {
+      payload.status = 'cancelled';
+      if (!payload.attendanceStatus || payload.attendanceStatus === 'scheduled') {
+        payload.attendanceStatus =
+          existing.attendanceStatus === 'not_coming' || existing.attendanceStatus === 'skipped'
+            ? existing.attendanceStatus
+            : 'cancelled';
+      }
+      payload.cancellationSource = updates.cancellationSource || 'occurrence';
+      payload.cancelledAt = existing.cancelledAt || nowIso;
+      payload.recurringOccurrenceKey =
+        existing.recurringOccurrenceKey ||
+        this.buildRecurringOccurrenceKey(
+          existing.recurringScheduleId,
+          existing.date,
+          existing.startTime,
+          existing.endTime
+        );
+    }
 
     let updated: Booking | null = null;
     if (this.isMongoConnected && this.db) {
@@ -2437,6 +2489,27 @@ class DatabaseService {
       const wasPaid = existing?.paymentStatus === 'paid';
       const wasCompleted = existing?.status === 'completed';
 
+      // 0. If this is a recurring occurrence being cancelled or marked not coming / skipped,
+      // permanently persist the cancellation exception against the parent recurring schedule
+      if (isRecurringOccurrenceCancel && updated.recurringScheduleId) {
+        try {
+          const excAction =
+            updated.attendanceStatus === 'not_coming'
+              ? 'not_coming'
+              : updated.attendanceStatus === 'skipped'
+              ? 'skipped'
+              : 'cancelled';
+          await this.recordScheduleCancellationException(updated.recurringScheduleId, updated.date, {
+            reason: updates.cancellationReason || updated.cancellationReason || 'Recurring occurrence cancelled',
+            bookingId: updated.id,
+            action: excAction,
+            emitNotification: existing?.status !== 'cancelled',
+          });
+        } catch (recErr) {
+          console.warn('Error persisting recurring cancellation exception:', recErr);
+        }
+      }
+
       // 1. Award loyalty points if newly completed & paid (or if completed booking became paid)
       if (isCompleted && isPaid && (!wasCompleted || !wasPaid)) {
         try {
@@ -2447,7 +2520,7 @@ class DatabaseService {
       }
 
       // 2. Reverse loyalty points if cancelled
-      if (updates.status === 'cancelled' && wasCompleted) {
+      if (payload.status === 'cancelled' && wasCompleted) {
         try {
           await this.processBookingCancelledOrRefunded(updated);
         } catch (e) {
@@ -2483,6 +2556,7 @@ class DatabaseService {
     const notes = reason ? `${booking.notes ? booking.notes + ' | ' : ''}Cancelled: ${reason}` : booking.notes;
     const updated = await this.updateBooking(id, {
       status: 'cancelled',
+      cancellationReason: reason || booking.cancellationReason || 'Cancelled by customer/admin',
       notes,
     });
 
@@ -2493,6 +2567,19 @@ class DatabaseService {
     if (!id) return false;
     const rawId = id.trim();
     const cleanId = rawId.toUpperCase();
+    const existing = await this.getBookingById(rawId);
+    if (existing?.recurringScheduleId && existing.cancellationSource !== 'schedule_paused') {
+      try {
+        await this.recordScheduleCancellationException(existing.recurringScheduleId, existing.date, {
+          reason: 'Recurring occurrence deleted by admin',
+          bookingId: existing.id,
+          action: 'cancelled',
+          emitNotification: existing.status !== 'cancelled',
+        });
+      } catch (err) {
+        console.warn('Warning recording recurring exception before booking delete:', err);
+      }
+    }
     if (this.isMongoConnected && this.db) {
       const res = await this.db.collection<Booking>('bookings').deleteOne({
         $or: [{ id: cleanId }, { id: rawId }, { id: rawId.toLowerCase() }],
@@ -2514,6 +2601,32 @@ class DatabaseService {
   async deleteBookings(ids: string[]): Promise<number> {
     if (!ids || ids.length === 0) return 0;
     const cleanIds = ids.map((i) => i.trim().toUpperCase());
+
+    let matchedRecurring: Booking[] = [];
+    if (this.isMongoConnected && this.db) {
+      matchedRecurring = await this.db
+        .collection<Booking>('bookings')
+        .find({ id: { $in: cleanIds }, recurringScheduleId: { $exists: true, $ne: '' } })
+        .toArray();
+    } else {
+      const idSet = new Set(cleanIds);
+      matchedRecurring = this.fileBookings.filter((b) => idSet.has(b.id) && b.recurringScheduleId);
+    }
+
+    for (const b of matchedRecurring) {
+      if (b.recurringScheduleId && b.cancellationSource !== 'schedule_paused') {
+        try {
+          await this.recordScheduleCancellationException(b.recurringScheduleId, b.date, {
+            reason: 'Recurring occurrence deleted by admin',
+            bookingId: b.id,
+            action: 'cancelled',
+            emitNotification: b.status !== 'cancelled',
+          });
+        } catch (err) {
+          console.warn('Warning recording recurring exception before batch booking delete:', err);
+        }
+      }
+    }
 
     if (this.isMongoConnected && this.db) {
       const res = await this.db.collection<Booking>('bookings').deleteMany({ id: { $in: cleanIds } });
@@ -3569,8 +3682,15 @@ class DatabaseService {
       time: notif.time || getNowInKolkata().timeStr,
       duration: notif.duration,
       amount: notif.amount,
+      status: notif.status || 'Confirmed',
       isRead: notif.isRead ?? false,
       createdAt: notif.createdAt || new Date().toISOString(),
+      ...(notif.recurringScheduleId ? { recurringScheduleId: notif.recurringScheduleId } : {}),
+      ...(notif.notificationKind ? { notificationKind: notif.notificationKind } : {}),
+      ...(notif.occurrenceCount !== undefined ? { occurrenceCount: notif.occurrenceCount } : {}),
+      ...(notif.dateRange ? { dateRange: notif.dateRange } : {}),
+      ...(notif.scheduleSummary ? { scheduleSummary: notif.scheduleSummary } : {}),
+      ...(notif.actionUrl ? { actionUrl: notif.actionUrl } : {}),
     };
     if (this.isMongoConnected && this.db) {
       try {
@@ -3579,8 +3699,10 @@ class DatabaseService {
           { $setOnInsert: record },
           { upsert: true }
         );
-      } catch (err) {
-        console.warn('Could not insert admin notification to MongoDB:', err);
+      } catch (err: any) {
+        if (err?.code !== 11000) {
+          console.warn('Could not insert admin notification to MongoDB:', err);
+        }
       }
     }
     const exists = this.fileAdminNotifications.some((n) => n.referenceId === record.referenceId);
@@ -9061,6 +9183,499 @@ class DatabaseService {
       .sort((a, b) => (b.date > a.date ? 1 : -1));
   }
 
+  private buildRecurringOccurrenceKey(
+    scheduleId: string,
+    date: string,
+    startTime: string,
+    endTime: string
+  ): string {
+    return `${scheduleId}::${date}::${startTime}-${endTime}`;
+  }
+
+  private normalizeOccurrenceExceptionsList(
+    existing?: RecurringOccurrenceException[] | Record<string, RecurringOccurrenceException>
+  ): RecurringOccurrenceException[] {
+    if (!existing) return [];
+    if (Array.isArray(existing)) return [...existing];
+    return Object.values(existing).filter((ex): ex is RecurringOccurrenceException => Boolean(ex && ex.date));
+  }
+
+  private findOccurrenceException(
+    existing: RecurringOccurrenceException[] | Record<string, RecurringOccurrenceException> | undefined,
+    date: string
+  ): RecurringOccurrenceException | undefined {
+    const list = this.normalizeOccurrenceExceptionsList(existing);
+    return list.find((ex) => ex.date === date);
+  }
+
+  private upsertOccurrenceExceptionList(
+    existing: RecurringOccurrenceException[] | Record<string, RecurringOccurrenceException> | undefined,
+    next: RecurringOccurrenceException
+  ): RecurringOccurrenceException[] {
+    const filtered = this.normalizeOccurrenceExceptionsList(existing).filter((ex) => ex.date !== next.date);
+    return [...filtered, next].sort((a, b) => a.date.localeCompare(b.date));
+  }
+
+  private isScheduleDateCancelled(schedule: RecurringCustomerSchedule, date: string): boolean {
+    if (!schedule || !date) return false;
+    if (Array.isArray(schedule.cancelledDates) && schedule.cancelledDates.includes(date)) {
+      return true;
+    }
+    if (Array.isArray(schedule.skippedDates) && schedule.skippedDates.includes(date)) {
+      return true;
+    }
+    if (this.findOccurrenceException(schedule.occurrenceExceptions, date)) {
+      return true;
+    }
+    const actionOnDate = schedule.occurrenceActions?.find((oa) => oa.date === date);
+    if (
+      actionOnDate &&
+      ['not_coming', 'skipped', 'cancelled', 'released'].includes(actionOnDate.action)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private getEffectiveGenerationHorizon(
+    schedule: RecurringCustomerSchedule,
+    requestedDaysAhead = 14
+  ): number {
+    if (requestedDaysAhead > 14) return requestedDaysAhead;
+    if (schedule.endDate) {
+      const { dateStr: todayStr } = getNowInKolkata();
+      const daysUntilEnd = diffDaysBetweenDates(todayStr, schedule.endDate);
+      if (daysUntilEnd > requestedDaysAhead && daysUntilEnd <= 62) {
+        return daysUntilEnd;
+      }
+    }
+    return requestedDaysAhead;
+  }
+
+  private async acquireSchedulerLock(lockName: string, ttlMs = 120_000): Promise<boolean> {
+    if (!this.isMongoConnected || !this.db) return true;
+    const locksCol = this.db.collection<{ _id: string; ownerId: string; acquiredAt: Date; expiresAt: Date }>('scheduler_locks');
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + ttlMs);
+    try {
+      const updated = await locksCol.findOneAndUpdate(
+        {
+          _id: lockName,
+          $or: [{ expiresAt: { $lte: now } }, { ownerId: this.schedulerOwnerId }],
+        },
+        {
+          $set: {
+            ownerId: this.schedulerOwnerId,
+            acquiredAt: now,
+            expiresAt,
+          },
+        },
+        { returnDocument: 'after' }
+      );
+      if (updated) return true;
+
+      await locksCol.insertOne({
+        _id: lockName,
+        ownerId: this.schedulerOwnerId,
+        acquiredAt: now,
+        expiresAt,
+      });
+      return true;
+    } catch (err: any) {
+      if (err?.code === 11000) {
+        return false;
+      }
+      console.warn(`Scheduler lock acquisition warning (${lockName}):`, err?.message || err);
+      return true;
+    }
+  }
+
+  private async releaseSchedulerLock(lockName: string): Promise<void> {
+    if (!this.isMongoConnected || !this.db) return;
+    try {
+      await this.db
+        .collection<{ _id: string; ownerId: string }>('scheduler_locks')
+        .deleteOne({ _id: lockName, ownerId: this.schedulerOwnerId });
+    } catch (err) {
+      console.warn(`Scheduler lock release warning (${lockName}):`, err);
+    }
+  }
+
+  private async notifyConsolidatedRecurringEvent(params: {
+    schedule: RecurringCustomerSchedule;
+    notificationKind: NonNullable<AdminNotificationRecord['notificationKind']>;
+    title: string;
+    referenceId: string;
+    occurrenceLabel: string;
+    occurrenceCount: number;
+    status: string;
+    eventDate?: string;
+    extraLine?: string;
+  }): Promise<void> {
+    const { schedule, notificationKind, title, referenceId, occurrenceLabel, occurrenceCount, status, eventDate, extraLine } = params;
+    const scheduleSummary = formatRecurringScheduleDays(schedule.frequency, schedule.selectedDays);
+    const dateRange = formatDateRangePeriod(schedule.startDate, schedule.endDate);
+    const timeRange = `${formatTo12Hour(schedule.startTime)} – ${formatTo12Hour(schedule.endTime)}`;
+    const lines = [
+      `Customer: ${schedule.customerName}`,
+      `Equipment: ${schedule.resourceName}`,
+      `Time: ${timeRange}`,
+      `Schedule: ${scheduleSummary}`,
+      `Period: ${dateRange}`,
+      `${occurrenceLabel}: ${occurrenceCount}`,
+    ];
+    if (extraLine) {
+      lines.push(extraLine);
+    }
+    const details = lines.join('\n');
+    const actionUrl = `/#/admin?adminTab=recurring&scheduleId=${encodeURIComponent(schedule.id)}`;
+
+    await this.createAdminNotification({
+      id: `notif-${referenceId}`,
+      type: 'booking',
+      referenceId,
+      title,
+      customerName: schedule.customerName,
+      details,
+      date: eventDate || schedule.startDate || getNowInKolkata().dateStr,
+      time: timeRange,
+      duration: `${schedule.durationMinutes}m`,
+      amount: schedule.agreedPrice,
+      status,
+      recurringScheduleId: schedule.id,
+      notificationKind,
+      occurrenceCount,
+      dateRange,
+      scheduleSummary,
+      actionUrl,
+      isRead: false,
+      createdAt: new Date().toISOString(),
+    });
+
+    import('./services/pushNotification')
+      .then(({ pushNotificationService }) =>
+        pushNotificationService.notifyRecurringScheduleEvent({
+          referenceId,
+          scheduleId: schedule.id,
+          title,
+          customerName: schedule.customerName,
+          details,
+          date: eventDate || schedule.startDate || getNowInKolkata().dateStr,
+          time: timeRange,
+          amount: schedule.agreedPrice,
+          status,
+          notificationKind,
+          occurrenceCount,
+          dateRange,
+          scheduleSummary,
+          actionUrl,
+        })
+      )
+      .catch((pushErr) => {
+        console.warn('Non-fatal recurring push notification warning:', pushErr?.message || pushErr);
+      });
+  }
+
+  private async recordScheduleCancellationException(
+    scheduleId: string,
+    date: string,
+    params: {
+      reason?: string;
+      cancelledBy?: string;
+      bookingId?: string;
+      action?: 'not_coming' | 'skipped' | 'cancelled' | 'released';
+      emitNotification?: boolean;
+      extraCancelledCount?: number;
+    } = {}
+  ): Promise<{ schedule: RecurringCustomerSchedule | null; newlyCancelled: boolean }> {
+    return this.acquireLock(`recurring_schedule_${scheduleId}`, async () => {
+      const schedule = await this.getRecurringScheduleById(scheduleId);
+      if (!schedule) {
+        return { schedule: null, newlyCancelled: false };
+      }
+
+      const nowIso = new Date().toISOString();
+      const action = params.action || 'cancelled';
+      const wasAlreadyCancelled = this.isScheduleDateCancelled(schedule, date);
+
+      const cancelledSet = new Set<string>(schedule.cancelledDates || []);
+      cancelledSet.add(date);
+
+      const skippedSet = new Set<string>(schedule.skippedDates || []);
+      if (['not_coming', 'skipped', 'released'].includes(action)) {
+        skippedSet.add(date);
+      }
+
+      const exceptionStatus: RecurringOccurrenceException['status'] =
+        action === 'not_coming'
+          ? 'not_coming'
+          : action === 'skipped' || action === 'released'
+          ? 'skipped'
+          : 'cancelled';
+
+      const existingException = this.findOccurrenceException(schedule.occurrenceExceptions, date);
+      const occurrenceExceptions = this.upsertOccurrenceExceptionList(schedule.occurrenceExceptions, {
+        date,
+        startTime: schedule.startTime,
+        endTime: schedule.endTime,
+        status: exceptionStatus,
+        cancelledAt: existingException?.cancelledAt || nowIso,
+        cancelledBy: params.cancelledBy || 'Admin Staff',
+        reason: params.reason || existingException?.reason || `Occurrence ${exceptionStatus}`,
+        bookingId: params.bookingId || existingException?.bookingId,
+      });
+
+      const actionRecord: RecurringScheduleOccurrenceAction = {
+        date,
+        action,
+        actionAt: nowIso,
+        bookingId: params.bookingId || schedule.occurrenceActions?.find((oa) => oa.date === date)?.bookingId,
+        adminNotes: params.reason,
+      };
+
+      const existingAction = schedule.occurrenceActions?.find((oa) => oa.date === date);
+      const occurrenceActions =
+        existingAction && existingAction.action === action
+          ? schedule.occurrenceActions || []
+          : [...(schedule.occurrenceActions || []).filter((oa) => oa.date !== date), actionRecord];
+
+      const history = wasAlreadyCancelled
+        ? schedule.history || []
+        : [
+            ...(schedule.history || []),
+            {
+              timestamp: nowIso,
+              action: `OCCURRENCE_${action.toUpperCase()}`,
+              details: `Occurrence on ${date} marked ${action} & permanently excluded from regeneration${params.reason ? ` (${params.reason})` : ''}`,
+            },
+          ];
+
+      const scheduleUpdates: Partial<RecurringCustomerSchedule> = {
+        cancelledDates: Array.from(cancelledSet).sort(),
+        skippedDates: Array.from(skippedSet).sort(),
+        occurrenceExceptions,
+        occurrenceActions,
+        history,
+        updatedAt: nowIso,
+      };
+
+      if (this.isMongoConnected && this.db) {
+        await this.db
+          .collection<RecurringCustomerSchedule>('recurring_schedules')
+          .updateOne({ id: scheduleId }, { $set: scheduleUpdates });
+      }
+
+      const sIdx = this.fileRecurringSchedules.findIndex((s) => s.id === scheduleId);
+      if (sIdx !== -1) {
+        this.fileRecurringSchedules[sIdx] = { ...this.fileRecurringSchedules[sIdx], ...scheduleUpdates };
+        this.saveRecurringSchedulesToFile();
+      }
+
+      const updatedSchedule = { ...schedule, ...scheduleUpdates };
+
+      if (params.emitNotification && !wasAlreadyCancelled) {
+        await this.notifyConsolidatedRecurringEvent({
+          schedule: updatedSchedule,
+          notificationKind: 'recurring_occurrence_cancelled',
+          title: 'Recurring Occurrence Cancelled',
+          referenceId: `rec-occ-cancel-${scheduleId}-${date}`,
+          occurrenceLabel: 'Occurrences cancelled',
+          occurrenceCount: params.extraCancelledCount || 1,
+          status: 'Occurrence Cancelled',
+          eventDate: date,
+          extraLine: `Date cancelled: ${formatReadableDate(date, true)}`,
+        });
+      }
+
+      return { schedule: updatedSchedule, newlyCancelled: !wasAlreadyCancelled };
+    });
+  }
+
+  /**
+   * Backfills cancellation exceptions for previously cancelled recurring occurrences,
+   * reconciles duplicate recurringOccurrenceKey values without deleting historical records,
+   * and ensures MongoDB sparse unique safeguard indexes exist cleanly.
+   */
+  async reconcileRecurringExceptionsAndKeys(): Promise<void> {
+    if (!this.isMongoConnected || !this.db) return;
+
+    return this.acquireLock('reconcile_recurring_keys', async () => {
+      if (!this.isMongoConnected || !this.db) return;
+      const schedulesCol = this.db.collection<RecurringCustomerSchedule>('recurring_schedules');
+      const bookingsCol = this.db.collection<Booking>('bookings');
+
+    const [schedules, recurringBookings] = await Promise.all([
+      schedulesCol.find({}).toArray(),
+      bookingsCol.find({ recurringScheduleId: { $exists: true, $ne: '' } }).toArray(),
+    ]);
+
+    const scheduleMap = new Map<string, RecurringCustomerSchedule>();
+    for (const s of schedules) {
+      scheduleMap.set(s.id, s);
+    }
+
+    // 1. Protect any (scheduleId, date) where all bookings were already cancelled (not paused)
+    const byScheduleDate = new Map<string, Booking[]>();
+    const byOccurrenceKey = new Map<string, Booking[]>();
+
+    for (const b of recurringBookings) {
+      if (!b.recurringScheduleId || !b.date) continue;
+      const sdKey = `${b.recurringScheduleId}::${b.date}`;
+      if (!byScheduleDate.has(sdKey)) byScheduleDate.set(sdKey, []);
+      byScheduleDate.get(sdKey)!.push(b);
+
+      const occKey = this.buildRecurringOccurrenceKey(
+        b.recurringScheduleId,
+        b.date,
+        b.startTime,
+        b.endTime
+      );
+      if (!byOccurrenceKey.has(occKey)) byOccurrenceKey.set(occKey, []);
+      byOccurrenceKey.get(occKey)!.push(b);
+    }
+
+    for (const [sdKey, docs] of byScheduleDate.entries()) {
+      const [scheduleId, date] = sdKey.split('::');
+      const schedule = scheduleMap.get(scheduleId);
+      if (!schedule) continue;
+
+      const hasActiveOrCompleted = docs.some((d) =>
+        ['confirmed', 'active', 'pending', 'completed'].includes(d.status)
+      );
+      const hasOccurrenceCancel = docs.some(
+        (d) =>
+          d.status === 'cancelled' &&
+          d.cancellationSource !== 'schedule_paused' &&
+          d.cancellationSource !== 'schedule_cancelled' &&
+          d.cancellationSource !== 'schedule_deleted' &&
+          d.cancellationSource !== 'schedule_updated'
+      );
+
+      if (!hasActiveOrCompleted && hasOccurrenceCancel && !this.isScheduleDateCancelled(schedule, date)) {
+        const latestCancelled = [...docs].sort((a, b) =>
+          (b.updatedAt || b.createdAt || '').localeCompare(a.updatedAt || a.createdAt || '')
+        )[0];
+        const excAction =
+          latestCancelled?.attendanceStatus === 'not_coming'
+            ? 'not_coming'
+            : latestCancelled?.attendanceStatus === 'skipped'
+            ? 'skipped'
+            : 'cancelled';
+        const nowIso = new Date().toISOString();
+        const cancelledDates = Array.from(new Set([...(schedule.cancelledDates || []), date])).sort();
+        const skippedDates = ['not_coming', 'skipped'].includes(excAction)
+          ? Array.from(new Set([...(schedule.skippedDates || []), date])).sort()
+          : schedule.skippedDates || [];
+        const occurrenceExceptions = this.upsertOccurrenceExceptionList(schedule.occurrenceExceptions, {
+          date,
+          startTime: schedule.startTime,
+          endTime: schedule.endTime,
+          status: excAction,
+          cancelledAt: latestCancelled?.cancelledAt || latestCancelled?.updatedAt || nowIso,
+          cancelledBy: 'System Reconciliation',
+          reason: latestCancelled?.cancellationReason || 'Preserved historical occurrence cancellation',
+          bookingId: latestCancelled?.id,
+        });
+        const occurrenceActions = [
+          ...(schedule.occurrenceActions || []).filter((oa) => oa.date !== date),
+          {
+            date,
+            action: excAction as RecurringScheduleOccurrenceAction['action'],
+            actionAt: latestCancelled?.cancelledAt || latestCancelled?.updatedAt || nowIso,
+            bookingId: latestCancelled?.id,
+            adminNotes: latestCancelled?.cancellationReason,
+          },
+        ];
+
+        await schedulesCol.updateOne(
+          { id: scheduleId },
+          {
+            $set: {
+              cancelledDates,
+              skippedDates,
+              occurrenceExceptions,
+              occurrenceActions,
+            },
+          }
+        );
+        schedule.cancelledDates = cancelledDates;
+        schedule.skippedDates = skippedDates;
+        schedule.occurrenceExceptions = occurrenceExceptions;
+        schedule.occurrenceActions = occurrenceActions;
+      }
+    }
+
+    // 2. Ensure at most one canonical booking per (scheduleId, date, startTime, endTime) carries recurringOccurrenceKey
+    const bulkOps: any[] = [];
+    for (const [occKey, docs] of byOccurrenceKey.entries()) {
+      const pauseOrUpdateDocs = docs.filter(
+        (d) =>
+          d.cancellationSource === 'schedule_paused' || d.cancellationSource === 'schedule_updated'
+      );
+      for (const pd of pauseOrUpdateDocs) {
+        if (pd.recurringOccurrenceKey) {
+          bulkOps.push({
+            updateOne: {
+              filter: { _id: (pd as any)._id },
+              update: { $unset: { recurringOccurrenceKey: '' } },
+            },
+          });
+        }
+      }
+
+      const eligibleDocs = docs.filter(
+        (d) =>
+          d.cancellationSource !== 'schedule_paused' && d.cancellationSource !== 'schedule_updated'
+      );
+      if (eligibleDocs.length === 0) continue;
+
+      const sortedEligible = [...eligibleDocs].sort((a, b) => {
+        const aLive = ['confirmed', 'active', 'pending', 'completed'].includes(a.status) ? 1 : 0;
+        const bLive = ['confirmed', 'active', 'pending', 'completed'].includes(b.status) ? 1 : 0;
+        if (aLive !== bLive) return bLive - aLive;
+        return (b.updatedAt || b.createdAt || '').localeCompare(a.updatedAt || a.createdAt || '');
+      });
+
+      const canonical = sortedEligible[0];
+      if (canonical.recurringOccurrenceKey !== occKey) {
+        bulkOps.push({
+          updateOne: {
+            filter: { _id: (canonical as any)._id },
+            update: { $set: { recurringOccurrenceKey: occKey } },
+          },
+        });
+      }
+
+      for (let i = 1; i < sortedEligible.length; i++) {
+        const dup = sortedEligible[i];
+        if (dup.recurringOccurrenceKey) {
+          bulkOps.push({
+            updateOne: {
+              filter: { _id: (dup as any)._id },
+              update: { $unset: { recurringOccurrenceKey: '' } },
+            },
+          });
+        }
+      }
+    }
+
+    if (bulkOps.length > 0) {
+      await bookingsCol.bulkWrite(bulkOps, { ordered: false });
+    }
+
+    // 3. Create sparse unique & lookup indexes
+    await Promise.all([
+      bookingsCol.createIndex({ recurringOccurrenceKey: 1 }, { unique: true, sparse: true }),
+      this.db.collection('scheduler_locks').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+      this.db.collection('admin_notifications').createIndex({ recurringScheduleId: 1 }),
+    ]);
+
+    // Sync reconciled schedules to file cache
+    this.fileRecurringSchedules = await schedulesCol.find({}).sort({ createdAt: -1 }).toArray();
+    this.saveRecurringSchedulesToFile();
+    });
+  }
+
   async createRecurringSchedule(
     data: Omit<RecurringCustomerSchedule, 'id' | 'createdAt' | 'updatedAt'>
   ): Promise<RecurringCustomerSchedule> {
@@ -9079,7 +9694,10 @@ class DatabaseService {
       id,
       resourceName,
       status: data.status || 'active',
-      occurrenceActions: [],
+      cancelledDates: Array.isArray(data.cancelledDates) ? Array.from(new Set(data.cancelledDates)).sort() : [],
+      skippedDates: Array.isArray(data.skippedDates) ? Array.from(new Set(data.skippedDates)).sort() : [],
+      occurrenceExceptions: this.normalizeOccurrenceExceptionsList(data.occurrenceExceptions),
+      occurrenceActions: Array.isArray(data.occurrenceActions) ? data.occurrenceActions : [],
       history: [
         {
           timestamp: nowIso,
@@ -9098,12 +9716,28 @@ class DatabaseService {
     this.fileRecurringSchedules.unshift(newSchedule);
     this.saveRecurringSchedulesToFile();
 
-    // Immediately generate upcoming bookings for this schedule
+    // Immediately generate upcoming bookings for this schedule and dispatch ONE consolidated admin notification
+    let createdCount = 0;
+    let conflictsCount = 0;
     try {
-      await this.generateRecurringBookingsForSchedule(newSchedule, 14);
+      const horizon = this.getEffectiveGenerationHorizon(newSchedule, 14);
+      const { generated, conflicts } = await this.generateRecurringBookingsForSchedule(newSchedule, horizon);
+      createdCount = generated.length;
+      conflictsCount = conflicts.length;
     } catch (err) {
       console.error('Error generating initial bookings for new recurring schedule:', err);
     }
+
+    await this.notifyConsolidatedRecurringEvent({
+      schedule: newSchedule,
+      notificationKind: 'recurring_created',
+      title: 'New Recurring Booking',
+      referenceId: `rec-create-${newSchedule.id}`,
+      occurrenceLabel: 'Occurrences created',
+      occurrenceCount: createdCount,
+      status: 'Active Recurring',
+      extraLine: conflictsCount > 0 ? `Conflicts skipped: ${conflictsCount}` : undefined,
+    });
 
     return newSchedule;
   }
@@ -9151,8 +9785,21 @@ class DatabaseService {
       this.saveRecurringSchedulesToFile();
     }
 
-    // Apply changes to future bookings if timing, resource, or pricing changed
-    if (applyToFutureBookings && (updates.startTime || updates.endTime || updates.resourceId || updates.agreedPrice !== undefined)) {
+    let updatedFutureCount = 0;
+
+    // Apply changes to future un-arrived scheduled bookings if timing, resource, pricing, days, or range changed
+    const hasScheduleShapeChange = Boolean(
+      updates.startTime ||
+        updates.endTime ||
+        updates.resourceId ||
+        updates.agreedPrice !== undefined ||
+        updates.selectedDays ||
+        updates.frequency ||
+        updates.startDate ||
+        updates.endDate !== undefined
+    );
+
+    if (applyToFutureBookings && hasScheduleShapeChange) {
       const { dateStr: todayStr } = getNowInKolkata();
       let futureBookings: Booking[] = [];
       if (this.isMongoConnected && this.db) {
@@ -9176,14 +9823,45 @@ class DatabaseService {
       }
 
       for (const b of futureBookings) {
+        const stillInRange = isDateInRange(b.date, updatedSchedule.startDate, updatedSchedule.endDate);
+        const dayOfWeek = getDayOfWeekFromDate(b.date) as DayOfWeek;
+        const stillMatchesDay =
+          updatedSchedule.frequency === 'daily' ||
+          !updatedSchedule.selectedDays?.length ||
+          updatedSchedule.selectedDays.includes(dayOfWeek);
+
+        if (!stillInRange || !stillMatchesDay) {
+          // Day/range moved away cleanly: mark cancelled without adding permanent single-date exception & preserve history
+          const cancelFields: Partial<Booking> = {
+            status: 'cancelled',
+            attendanceStatus: 'skipped',
+            cancellationSource: 'schedule_updated',
+            cancellationReason: 'Recurring schedule days/dates updated by admin',
+            cancelledAt: nowIso,
+            updatedAt: nowIso,
+          };
+          if (this.isMongoConnected && this.db) {
+            await this.db.collection<Booking>('bookings').updateOne(
+              { id: b.id },
+              { $set: cancelFields, $unset: { recurringOccurrenceKey: '' } }
+            );
+          }
+          const fIdx = this.fileBookings.findIndex((item) => item.id === b.id);
+          if (fIdx !== -1) {
+            this.fileBookings[fIdx] = { ...this.fileBookings[fIdx], ...cancelFields, recurringOccurrenceKey: undefined };
+          }
+          updatedFutureCount++;
+          continue;
+        }
+
         const newStartTime = updates.startTime || b.startTime;
         const newEndTime = updates.endTime || b.endTime;
         const newResourceId = updates.resourceId || b.resourceId;
         const newResourceName = resourceName;
         const newDuration = updates.durationMinutes || timeToMinutes(newEndTime) - timeToMinutes(newStartTime);
         const newTotalAmount = updates.agreedPrice !== undefined ? updates.agreedPrice : b.totalAmount;
+        const newOccKey = this.buildRecurringOccurrenceKey(id, b.date, newStartTime, newEndTime);
 
-        // Check conflict before updating
         const conflict = await this.checkConflict(newResourceId, b.date, newStartTime, newEndTime, b.id);
         if (!conflict.hasConflict) {
           const bookingUpdates: Partial<Booking> = {
@@ -9193,6 +9871,7 @@ class DatabaseService {
             resourceName: newResourceName,
             durationMinutes: newDuration,
             totalAmount: newTotalAmount,
+            recurringOccurrenceKey: newOccKey,
             updatedAt: nowIso,
           };
           if (this.isMongoConnected && this.db) {
@@ -9202,25 +9881,43 @@ class DatabaseService {
           if (fIdx !== -1) {
             this.fileBookings[fIdx] = { ...this.fileBookings[fIdx], ...bookingUpdates };
           }
+          updatedFutureCount++;
         }
       }
       this.saveBookingsToFile();
     }
 
-    // Re-run generation to fill any new future days
+    // Re-run generation to fill any newly matching future days (skipping any cancelledDates!)
+    let createdCount = 0;
+    let conflictsCount = 0;
     try {
-      await this.generateRecurringBookingsForSchedule(updatedSchedule, 14);
+      const horizon = this.getEffectiveGenerationHorizon(updatedSchedule, 14);
+      const { generated, conflicts } = await this.generateRecurringBookingsForSchedule(updatedSchedule, horizon);
+      createdCount = generated.length;
+      conflictsCount = conflicts.length;
     } catch (err) {
       console.error('Error regenerating bookings after schedule update:', err);
     }
+
+    await this.notifyConsolidatedRecurringEvent({
+      schedule: updatedSchedule,
+      notificationKind: 'recurring_updated',
+      title: 'Recurring Booking Updated',
+      referenceId: `rec-update-${id}-${nowIso.replace(/[:.]/g, '')}`,
+      occurrenceLabel: 'Occurrences updated',
+      occurrenceCount: updatedFutureCount + createdCount,
+      status: 'Schedule Updated',
+      extraLine: conflictsCount > 0 ? `Conflicts skipped: ${conflictsCount}` : undefined,
+    });
 
     return updatedSchedule;
   }
 
   async setRecurringScheduleStatus(
     id: string,
-    status: RecurringScheduleStatus
+    rawStatus: RecurringScheduleStatus | 'cancelled'
   ): Promise<RecurringCustomerSchedule | null> {
+    const status: RecurringScheduleStatus = rawStatus === 'cancelled' ? 'ended' : rawStatus;
     const nowIso = new Date().toISOString();
     const current = await this.getRecurringScheduleById(id);
     if (!current) return null;
@@ -9229,7 +9926,7 @@ class DatabaseService {
 
     const historyEntry = {
       timestamp: nowIso,
-      action: status === 'paused' ? 'SCHEDULE_PAUSED' : status === 'active' ? 'SCHEDULE_RESUMED' : 'SCHEDULE_ENDED',
+      action: status === 'paused' ? 'SCHEDULE_PAUSED' : status === 'active' ? 'SCHEDULE_RESUMED' : 'SCHEDULE_CANCELLED',
       details: `Status set to ${status} by admin`,
     };
 
@@ -9254,32 +9951,93 @@ class DatabaseService {
       this.saveRecurringSchedulesToFile();
     }
 
-    // If paused or ended, release all uncompleted FUTURE confirmed bookings
+    let affectedCount = 0;
+
+    // Preserve historical records: NEVER deleteMany on bookings! Cancel uncompleted future bookings cleanly.
     if (status === 'paused' || status === 'ended') {
+      const cancelSource: Booking['cancellationSource'] = status === 'paused' ? 'schedule_paused' : 'schedule_cancelled';
+      const cancelReason =
+        status === 'paused'
+          ? 'Recurring schedule paused by admin'
+          : 'Recurring schedule cancelled by admin';
+      const cancelFields: Partial<Booking> = {
+        status: 'cancelled',
+        attendanceStatus: status === 'paused' ? 'skipped' : 'cancelled',
+        cancellationSource: cancelSource,
+        cancellationReason: cancelReason,
+        cancelledAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      const filterDate = status === 'ended' ? { $gte: todayStr } : { $gt: todayStr };
+      const updateOp: UpdateFilter<Booking> =
+        status === 'paused'
+          ? { $set: cancelFields, $unset: { recurringOccurrenceKey: '' } }
+          : { $set: cancelFields };
+
       if (this.isMongoConnected && this.db) {
-        await this.db.collection<Booking>('bookings').deleteMany({
-          recurringScheduleId: id,
-          date: { $gt: todayStr },
-          status: 'confirmed',
-          attendanceStatus: 'scheduled',
+        const res = await this.db.collection<Booking>('bookings').updateMany(
+          {
+            recurringScheduleId: id,
+            date: filterDate,
+            status: 'confirmed',
+            attendanceStatus: { $in: ['scheduled', null as any, undefined as any] },
+          },
+          updateOp
+        );
+        affectedCount = res.modifiedCount || 0;
+      }
+
+      this.fileBookings.forEach((b) => {
+        const matchesDate = status === 'ended' ? b.date >= todayStr : b.date > todayStr;
+        if (
+          b.recurringScheduleId === id &&
+          matchesDate &&
+          b.status === 'confirmed' &&
+          (!b.attendanceStatus || b.attendanceStatus === 'scheduled')
+        ) {
+          Object.assign(b, cancelFields);
+          if (status === 'paused') {
+            b.recurringOccurrenceKey = undefined;
+          }
+          if (!this.isMongoConnected) {
+            affectedCount++;
+          }
+        }
+      });
+      this.saveBookingsToFile();
+
+      if (current.status !== status || affectedCount > 0) {
+        await this.notifyConsolidatedRecurringEvent({
+          schedule: updatedSchedule,
+          notificationKind: status === 'paused' ? 'recurring_paused' : 'recurring_cancelled',
+          title: status === 'paused' ? 'Recurring Booking Paused' : 'Recurring Booking Cancelled',
+          referenceId: `rec-${status}-${id}-${nowIso.replace(/[:.]/g, '')}`,
+          occurrenceLabel: status === 'paused' ? 'Occurrences paused' : 'Occurrences cancelled',
+          occurrenceCount: affectedCount,
+          status: status === 'paused' ? 'Paused' : 'Cancelled',
         });
       }
-      this.fileBookings = this.fileBookings.filter(
-        (b) =>
-          !(
-            b.recurringScheduleId === id &&
-            b.date > todayStr &&
-            b.status === 'confirmed' &&
-            b.attendanceStatus === 'scheduled'
-          )
-      );
-      this.saveBookingsToFile();
     } else if (status === 'active') {
-      // Regenerate bookings for resumed schedule
+      // Regenerate bookings for resumed schedule while still honouring individually cancelled dates
       try {
-        await this.generateRecurringBookingsForSchedule(updatedSchedule, 14);
+        const horizon = this.getEffectiveGenerationHorizon(updatedSchedule, 14);
+        const { generated } = await this.generateRecurringBookingsForSchedule(updatedSchedule, horizon);
+        affectedCount = generated.length;
       } catch (err) {
         console.error('Error generating bookings on schedule resume:', err);
+      }
+
+      if (current.status !== 'active' || affectedCount > 0) {
+        await this.notifyConsolidatedRecurringEvent({
+          schedule: updatedSchedule,
+          notificationKind: 'recurring_resumed',
+          title: 'Recurring Booking Resumed',
+          referenceId: `rec-resume-${id}-${nowIso.replace(/[:.]/g, '')}`,
+          occurrenceLabel: 'Occurrences created',
+          occurrenceCount: affectedCount,
+          status: 'Active Recurring',
+        });
       }
     }
 
@@ -9289,28 +10047,35 @@ class DatabaseService {
   async deleteRecurringSchedule(id: string): Promise<boolean> {
     const nowIso = new Date().toISOString();
     const { dateStr: todayStr } = getNowInKolkata();
+    const schedule = await this.getRecurringScheduleById(id);
 
     let deleted = false;
+    let cancelledFutureCount = 0;
+
     if (this.isMongoConnected && this.db) {
       const res = await this.db.collection<RecurringCustomerSchedule>('recurring_schedules').deleteOne({ id });
       deleted = (res.deletedCount || 0) > 0;
 
-      // Cancel future confirmed bookings
-      await this.db.collection<Booking>('bookings').updateMany(
+      // Cancel future confirmed bookings while preserving historical booking rows
+      const updateRes = await this.db.collection<Booking>('bookings').updateMany(
         {
           recurringScheduleId: id,
           date: { $gte: todayStr },
           status: 'confirmed',
-          attendanceStatus: 'scheduled',
+          attendanceStatus: { $in: ['scheduled', null as any, undefined as any] },
         },
         {
           $set: {
             status: 'cancelled',
-            cancellationReason: 'Recurring schedule deleted by admin',
+            attendanceStatus: 'cancelled',
+            cancellationSource: 'schedule_deleted',
+            cancellationReason: 'Recurring schedule cancelled/deleted by admin',
+            cancelledAt: nowIso,
             updatedAt: nowIso,
           },
         }
       );
+      cancelledFutureCount = updateRes.modifiedCount || 0;
     }
 
     const prevLen = this.fileRecurringSchedules.length;
@@ -9326,14 +10091,32 @@ class DatabaseService {
         b.recurringScheduleId === id &&
         b.date >= todayStr &&
         b.status === 'confirmed' &&
-        b.attendanceStatus === 'scheduled'
+        (!b.attendanceStatus || b.attendanceStatus === 'scheduled')
       ) {
         b.status = 'cancelled';
-        b.cancellationReason = 'Recurring schedule deleted by admin';
+        b.attendanceStatus = 'cancelled';
+        b.cancellationSource = 'schedule_deleted';
+        b.cancellationReason = 'Recurring schedule cancelled/deleted by admin';
+        b.cancelledAt = nowIso;
         b.updatedAt = nowIso;
+        if (!this.isMongoConnected) {
+          cancelledFutureCount++;
+        }
       }
     });
     this.saveBookingsToFile();
+
+    if (deleted && schedule) {
+      await this.notifyConsolidatedRecurringEvent({
+        schedule,
+        notificationKind: 'recurring_cancelled',
+        title: 'Recurring Booking Cancelled',
+        referenceId: `rec-delete-${id}`,
+        occurrenceLabel: 'Occurrences cancelled',
+        occurrenceCount: cancelledFutureCount,
+        status: 'Cancelled',
+      });
+    }
 
     return deleted;
   }
@@ -9343,35 +10126,34 @@ class DatabaseService {
     date: string,
     action: 'arrived' | 'not_coming' | 'skipped' | 'cancelled' | 'released',
     notes?: string
-  ): Promise<{ success: boolean; message: string; booking?: Booking }> {
+  ): Promise<{ success: boolean; alreadyCancelled?: boolean; message: string; booking?: Booking; schedule?: RecurringCustomerSchedule }> {
     const nowIso = new Date().toISOString();
-    const schedule = await this.getRecurringScheduleById(scheduleId);
-    if (!schedule) {
+    const initialSchedule = await this.getRecurringScheduleById(scheduleId);
+    if (!initialSchedule) {
       return { success: false, message: 'Recurring schedule not found.' };
     }
 
-    // Find linked booking for this date
-    let targetBooking: Booking | null = null;
+    // Find ALL linked bookings for this date (handles any legacy duplicates cleanly)
+    let matchingBookings: Booking[] = [];
     if (this.isMongoConnected && this.db) {
-      targetBooking = await this.db.collection<Booking>('bookings').findOne({
-        recurringScheduleId: scheduleId,
-        date,
-      });
+      matchingBookings = await this.db
+        .collection<Booking>('bookings')
+        .find({ recurringScheduleId: scheduleId, date })
+        .toArray();
     } else {
-      targetBooking = this.fileBookings.find((b) => b.recurringScheduleId === scheduleId && b.date === date) || null;
+      matchingBookings = this.fileBookings.filter(
+        (b) => b.recurringScheduleId === scheduleId && b.date === date
+      );
     }
 
-    const actionRecord: RecurringScheduleOccurrenceAction = {
-      date,
-      action,
-      actionAt: nowIso,
-      bookingId: targetBooking?.id,
-      adminNotes: notes,
-    };
+    let primaryBooking: Booking | undefined = matchingBookings[0];
 
     // 1. If action is arrived: mark attendance
     if (action === 'arrived') {
-      if (targetBooking) {
+      const target =
+        matchingBookings.find((b) => ['confirmed', 'active', 'completed'].includes(b.status)) ||
+        matchingBookings[0];
+      if (target) {
         const bookingUpdates: Partial<Booking> = {
           attendanceStatus: 'arrived',
           checkInStatus: 'checked_in',
@@ -9380,88 +10162,117 @@ class DatabaseService {
           updatedAt: nowIso,
         };
         if (this.isMongoConnected && this.db) {
-          await this.db.collection<Booking>('bookings').updateOne({ id: targetBooking.id }, { $set: bookingUpdates });
+          await this.db.collection<Booking>('bookings').updateOne({ id: target.id }, { $set: bookingUpdates });
         }
-        const bIdx = this.fileBookings.findIndex((b) => b.id === targetBooking!.id);
+        const bIdx = this.fileBookings.findIndex((b) => b.id === target.id);
         if (bIdx !== -1) {
           this.fileBookings[bIdx] = { ...this.fileBookings[bIdx], ...bookingUpdates };
           this.saveBookingsToFile();
         }
-        targetBooking = { ...targetBooking, ...bookingUpdates };
+        primaryBooking = { ...target, ...bookingUpdates };
       }
-    } else {
-      // 2. If action is not_coming, skipped, cancelled, or released:
-      // Cancel the occurrence and IMMEDIATELY release the slot!
-      if (targetBooking && targetBooking.status === 'confirmed') {
-        const cancelReason = notes || `Regular customer ${action === 'not_coming' ? 'not coming' : action} on ${date}. Slot released.`;
+
+      const occurrenceActions = [
+        ...(initialSchedule.occurrenceActions || []).filter((oa) => oa.date !== date),
+        {
+          date,
+          action: 'arrived' as const,
+          actionAt: nowIso,
+          bookingId: primaryBooking?.id,
+          adminNotes: notes,
+        },
+      ];
+      const historyEntry = {
+        timestamp: nowIso,
+        action: 'OCCURRENCE_ARRIVED',
+        details: `Occurrence on ${date}: arrived${notes ? ` (${notes})` : ''}`,
+      };
+      const scheduleUpdates = {
+        occurrenceActions,
+        history: [...(initialSchedule.history || []), historyEntry],
+        updatedAt: nowIso,
+      };
+      if (this.isMongoConnected && this.db) {
+        await this.db
+          .collection<RecurringCustomerSchedule>('recurring_schedules')
+          .updateOne({ id: scheduleId }, { $set: scheduleUpdates });
+      }
+      const sIdx = this.fileRecurringSchedules.findIndex((s) => s.id === scheduleId);
+      if (sIdx !== -1) {
+        this.fileRecurringSchedules[sIdx] = { ...this.fileRecurringSchedules[sIdx], ...scheduleUpdates };
+        this.saveRecurringSchedulesToFile();
+      }
+      return {
+        success: true,
+        message: 'Customer attendance marked as arrived.',
+        booking: primaryBooking,
+        schedule: { ...initialSchedule, ...scheduleUpdates },
+      };
+    }
+
+    // 2. If action is not_coming, skipped, cancelled, or released:
+    // Cancel all active/confirmed/pending bookings for this date AND permanently record date exception!
+    const normalizedAttendance: Booking['attendanceStatus'] =
+      action === 'not_coming'
+        ? 'not_coming'
+        : action === 'skipped' || action === 'released'
+        ? 'skipped'
+        : 'cancelled';
+
+    const cancelReason =
+      notes || `Regular customer ${action === 'not_coming' ? 'not coming' : action} on ${date}. Slot released.`;
+
+    let cancelledAnyActiveBooking = false;
+    for (const tb of matchingBookings) {
+      if (['confirmed', 'active', 'pending'].includes(tb.status)) {
+        const occKey =
+          tb.recurringOccurrenceKey ||
+          this.buildRecurringOccurrenceKey(scheduleId, tb.date, tb.startTime, tb.endTime);
         const bookingUpdates: Partial<Booking> = {
           status: 'cancelled',
-          attendanceStatus: 'not_coming',
+          attendanceStatus: normalizedAttendance,
+          cancellationSource: 'occurrence',
           cancellationReason: cancelReason,
+          cancelledAt: tb.cancelledAt || nowIso,
+          recurringOccurrenceKey: occKey,
           updatedAt: nowIso,
         };
         if (this.isMongoConnected && this.db) {
-          await this.db.collection<Booking>('bookings').updateOne({ id: targetBooking.id }, { $set: bookingUpdates });
+          await this.db.collection<Booking>('bookings').updateOne({ id: tb.id }, { $set: bookingUpdates });
         }
-        const bIdx = this.fileBookings.findIndex((b) => b.id === targetBooking!.id);
+        const bIdx = this.fileBookings.findIndex((b) => b.id === tb.id);
         if (bIdx !== -1) {
           this.fileBookings[bIdx] = { ...this.fileBookings[bIdx], ...bookingUpdates };
-          this.saveBookingsToFile();
         }
-        targetBooking = { ...targetBooking, ...bookingUpdates };
-
-        // Dispatch admin in-app notification
-        await this.createAdminNotification({
-          type: 'booking',
-          referenceId: targetBooking.id,
-          title: 'Regular Customer Slot Released',
-          customerName: schedule.customerName,
-          details: `${schedule.resourceName} on ${date} (${schedule.startTime}–${schedule.endTime}) released.`,
-          date,
-          time: `${schedule.startTime} – ${schedule.endTime}`,
-          duration: `${schedule.durationMinutes}m`,
-          amount: schedule.agreedPrice,
-          status: 'Slot Released',
-        });
+        primaryBooking = { ...tb, ...bookingUpdates };
+        cancelledAnyActiveBooking = true;
       }
     }
-
-    // Update schedule's occurrenceActions & history
-    const occurrenceActions = [
-      ...(schedule.occurrenceActions || []).filter((oa) => oa.date !== date),
-      actionRecord,
-    ];
-
-    const historyEntry = {
-      timestamp: nowIso,
-      action: `OCCURRENCE_${action.toUpperCase()}`,
-      details: `Occurrence on ${date}: ${action}${notes ? ` (${notes})` : ''}`,
-    };
-
-    const scheduleUpdates = {
-      occurrenceActions,
-      history: [...(schedule.history || []), historyEntry],
-      updatedAt: nowIso,
-    };
-
-    if (this.isMongoConnected && this.db) {
-      await this.db
-        .collection<RecurringCustomerSchedule>('recurring_schedules')
-        .updateOne({ id: scheduleId }, { $set: scheduleUpdates });
+    if (cancelledAnyActiveBooking) {
+      this.saveBookingsToFile();
     }
 
-    const sIdx = this.fileRecurringSchedules.findIndex((s) => s.id === scheduleId);
-    if (sIdx !== -1) {
-      this.fileRecurringSchedules[sIdx] = { ...this.fileRecurringSchedules[sIdx], ...scheduleUpdates };
-      this.saveRecurringSchedulesToFile();
-    }
+    const { schedule: updatedSchedule, newlyCancelled } = await this.recordScheduleCancellationException(
+      scheduleId,
+      date,
+      {
+        reason: cancelReason,
+        bookingId: primaryBooking?.id,
+        action,
+        emitNotification: cancelledAnyActiveBooking || true,
+      }
+    );
+
+    const alreadyCancelled = !newlyCancelled && !cancelledAnyActiveBooking;
 
     return {
       success: true,
-      message: action === 'arrived'
-        ? 'Customer attendance marked as arrived.'
-        : `Slot for ${date} successfully released for other customers. Recurring schedule preserved.`,
-      booking: targetBooking || undefined,
+      alreadyCancelled,
+      message: alreadyCancelled
+        ? `Occurrence for ${date} was already cancelled. No duplicate action needed.`
+        : `Slot for ${date} cancelled and released for other customers. Future schedule preserved.`,
+      booking: primaryBooking,
+      schedule: updatedSchedule || initialSchedule,
     };
   }
 
@@ -9469,194 +10280,246 @@ class DatabaseService {
     schedule: RecurringCustomerSchedule,
     daysAhead = 14
   ): Promise<{ generated: Booking[]; conflicts: any[] }> {
-    if (schedule.status !== 'active') {
-      return { generated: [], conflicts: [] };
-    }
-
-    const { dateStr: todayStr } = getNowInKolkata();
-    const generated: Booking[] = [];
-    const conflicts: any[] = [];
-    const nowIso = new Date().toISOString();
-
-    const resource = await this.getResourceById(schedule.resourceId);
-    const resourceName = resource ? resource.name : schedule.resourceName;
-    const category = resource ? resource.category : 'ps5';
-
-    for (let offset = 0; offset <= daysAhead; offset++) {
-      const targetDate = addDaysToDate(todayStr, offset);
-
-      // 1. Check if date is in schedule range
-      if (!isDateInRange(targetDate, schedule.startDate, schedule.endDate)) {
-        continue;
+    return this.acquireLock(`recurring_schedule_${schedule.id}`, async () => {
+      // Re-fetch authoritative state from database inside lock to respect cancellations/pauses
+      const freshSchedule = (await this.getRecurringScheduleById(schedule.id)) || schedule;
+      if (freshSchedule.status !== 'active') {
+        return { generated: [], conflicts: [] };
       }
 
-      // 2. Check frequency
-      if (schedule.frequency === 'selected_days' || schedule.frequency === 'custom_weekly') {
-        const dayOfWeek = getDayOfWeekFromDate(targetDate) as DayOfWeek;
-        if (!schedule.selectedDays || !schedule.selectedDays.includes(dayOfWeek)) {
+      const { dateStr: todayStr } = getNowInKolkata();
+      const effectiveDaysAhead = this.getEffectiveGenerationHorizon(freshSchedule, daysAhead);
+      const generated: Booking[] = [];
+      const conflicts: any[] = [];
+      const nowIso = new Date().toISOString();
+
+      const resource = await this.getResourceById(freshSchedule.resourceId);
+      const resourceName = resource ? resource.name : freshSchedule.resourceName;
+      const category = resource ? resource.category : 'ps5';
+
+      for (let offset = 0; offset <= effectiveDaysAhead; offset++) {
+        const targetDate = addDaysToDate(todayStr, offset);
+
+        // 1. Check if date is in schedule range
+        if (!isDateInRange(targetDate, freshSchedule.startDate, freshSchedule.endDate)) {
           continue;
         }
-      }
 
-      // 3. Check if this date was marked as not_coming / skipped / cancelled in occurrenceActions
-      const actionOnDate = schedule.occurrenceActions?.find((oa) => oa.date === targetDate);
-      if (
-        actionOnDate &&
-        ['not_coming', 'skipped', 'cancelled', 'released'].includes(actionOnDate.action)
-      ) {
-        continue;
-      }
-
-      // 4. Check if an active/confirmed booking already exists for this schedule on this date
-      let existingBookingOnDate: Booking | null = null;
-      if (this.isMongoConnected && this.db) {
-        existingBookingOnDate = await this.db.collection<Booking>('bookings').findOne({
-          recurringScheduleId: schedule.id,
-          date: targetDate,
-          status: { $in: ['confirmed', 'active', 'pending'] },
-        });
-      } else {
-        existingBookingOnDate =
-          this.fileBookings.find(
-            (b) =>
-              b.recurringScheduleId === schedule.id &&
-              b.date === targetDate &&
-              ['confirmed', 'active', 'pending'].includes(b.status)
-          ) || null;
-      }
-
-      if (existingBookingOnDate) {
-        // Already generated for this date
-        continue;
-      }
-
-      // 5. Check slot conflict with other existing bookings on this resource
-      const lockKey = `${schedule.resourceId}-${targetDate}`;
-      await this.acquireLock(lockKey, async () => {
-        const conflictCheck = await this.checkConflict(
-          schedule.resourceId,
-          targetDate,
-          schedule.startTime,
-          schedule.endTime
-        );
-
-        if (conflictCheck.hasConflict) {
-          conflicts.push({
-            scheduleId: schedule.id,
-            customerName: schedule.customerName,
-            resourceId: schedule.resourceId,
-            resourceName,
-            date: targetDate,
-            startTime: schedule.startTime,
-            endTime: schedule.endTime,
-            conflictingBookingId: conflictCheck.conflictingBooking?.id,
-          });
-
-          // Create notification of conflict
-          await this.createAdminNotification({
-            type: 'booking',
-            referenceId: `conflict-${schedule.id}-${targetDate}`,
-            title: 'Recurring Booking Conflict Detected',
-            customerName: schedule.customerName,
-            details: `Conflict with #${conflictCheck.conflictingBooking?.id} on ${resourceName} for ${targetDate} (${schedule.startTime}–${schedule.endTime}). Slot was not overwritten.`,
-            date: targetDate,
-            time: `${schedule.startTime} – ${schedule.endTime}`,
-            status: 'Conflict',
-          });
-          return;
+        // 2. Check frequency
+        if (freshSchedule.frequency === 'selected_days' || freshSchedule.frequency === 'custom_weekly') {
+          const dayOfWeek = getDayOfWeekFromDate(targetDate) as DayOfWeek;
+          if (!freshSchedule.selectedDays || !freshSchedule.selectedDays.includes(dayOfWeek)) {
+            continue;
+          }
         }
 
-        // 6. Generate the Booking
-        const bookingId = generateBookingId();
-        const durationMinutes = schedule.durationMinutes || (timeToMinutes(schedule.endTime) - timeToMinutes(schedule.startTime));
-        const originalPrice = schedule.agreedPrice + (schedule.discountAmount || 0);
+        // 3. Permanently skip any date recorded in cancelledDates, skippedDates, occurrenceExceptions, or occurrenceActions
+        if (this.isScheduleDateCancelled(freshSchedule, targetDate)) {
+          continue;
+        }
 
-        const newBooking: Booking = {
-          id: bookingId,
-          customerName: schedule.customerName,
-          phone: schedule.phone,
-          resourceId: schedule.resourceId,
-          resourceName,
-          category,
-          date: targetDate,
-          startTime: schedule.startTime,
-          endTime: schedule.endTime,
-          durationMinutes,
-          numberOfPeople: 1,
-          totalAmount: schedule.agreedPrice,
-          originalPrice,
-          discountAmount: schedule.discountAmount || 0,
-          discountType: schedule.discountType || 'none',
-          discountValue: schedule.discountValue || 0,
-          discountReason: 'Regular customer agreed recurring rate',
-          status: 'confirmed',
-          paymentStatus: 'unpaid', // Never mark recurring booking as paid automatically!
-          guestCode: await this.generateUniqueGuestCode(),
-          checkInStatus: 'pending',
-          recurringScheduleId: schedule.id,
-          isRecurring: true,
-          attendanceStatus: 'scheduled',
-          occurrenceDate: targetDate,
-          notes: schedule.notes ? `[Regular Customer] ${schedule.notes}` : '[Regular Customer Recurring Booking]',
-          source: 'admin',
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        };
-
+        // 4. Inspect ALL bookings for this schedule on this date (including cancelled occurrences!)
+        let bookingsOnDate: Booking[] = [];
         if (this.isMongoConnected && this.db) {
-          await this.db.collection<Booking>('bookings').insertOne(newBooking);
-        }
-        this.fileBookings.unshift(newBooking);
-        this.saveBookingsToFile();
-
-        // Automatically link/create CRM player profile and attach playerId/playerMongoId/gioId
-        try {
-          await this.linkPlayerToBooking(newBooking);
-        } catch (crmErr) {
-          console.warn('Non-fatal: Failed to link player to recurring booking:', crmErr);
+          bookingsOnDate = await this.db
+            .collection<Booking>('bookings')
+            .find({ recurringScheduleId: freshSchedule.id, date: targetDate })
+            .toArray();
+        } else {
+          bookingsOnDate = this.fileBookings.filter(
+            (b) => b.recurringScheduleId === freshSchedule.id && b.date === targetDate
+          );
         }
 
-        generated.push(newBooking);
+        const hasLiveOrCompletedBooking = bookingsOnDate.some((b) =>
+          ['confirmed', 'active', 'pending', 'completed'].includes(b.status)
+        );
+        if (hasLiveOrCompletedBooking) {
+          continue;
+        }
 
-        // Create admin notification for new recurring occurrence
-        await this.createAdminNotification({
-          type: 'booking',
-          referenceId: bookingId,
-          title: 'GioCasa — New Regular Customer Booking',
-          customerName: schedule.customerName,
-          details: `${resourceName} (${schedule.startTime}–${schedule.endTime})`,
-          date: targetDate,
-          time: `${schedule.startTime} – ${schedule.endTime}`,
-          duration: `${durationMinutes}m`,
-          amount: schedule.agreedPrice,
-          status: 'Confirmed',
+        const hasOccurrenceLevelCancel = bookingsOnDate.some(
+          (b) =>
+            b.status === 'cancelled' &&
+            b.cancellationSource !== 'schedule_paused' &&
+            b.cancellationSource !== 'schedule_updated'
+        );
+        if (hasOccurrenceLevelCancel) {
+          // Self-heal parent exception metadata quietly if a legacy cancelled occurrence wasn't recorded on schedule
+          if (!this.isScheduleDateCancelled(freshSchedule, targetDate)) {
+            const existingCancelled = bookingsOnDate.find((b) => b.status === 'cancelled');
+            const updatedSet = Array.from(new Set([...(freshSchedule.cancelledDates || []), targetDate])).sort();
+            const occExceptions = this.upsertOccurrenceExceptionList(freshSchedule.occurrenceExceptions, {
+              date: targetDate,
+              startTime: freshSchedule.startTime,
+              endTime: freshSchedule.endTime,
+              status: 'cancelled',
+              cancelledAt: existingCancelled?.cancelledAt || existingCancelled?.updatedAt || nowIso,
+              cancelledBy: 'Scheduler Safeguard',
+              reason: existingCancelled?.cancellationReason || 'Preserved existing cancelled booking',
+              bookingId: existingCancelled?.id,
+            });
+            freshSchedule.cancelledDates = updatedSet;
+            freshSchedule.occurrenceExceptions = occExceptions;
+            if (this.isMongoConnected && this.db) {
+              await this.db
+                .collection<RecurringCustomerSchedule>('recurring_schedules')
+                .updateOne(
+                  { id: freshSchedule.id },
+                  { $set: { cancelledDates: updatedSet, occurrenceExceptions: occExceptions } }
+                );
+            }
+          }
+          continue;
+        }
+
+        // 5. Check slot conflict and insert with unique occurrence key inside slot lock
+        const lockKey = `${freshSchedule.resourceId}-${targetDate}`;
+        await this.acquireLock(lockKey, async () => {
+          // Re-verify schedule state & cancellation right inside slot lock
+          const latest = await this.getRecurringScheduleById(freshSchedule.id);
+          if (!latest || latest.status !== 'active' || this.isScheduleDateCancelled(latest, targetDate)) {
+            return;
+          }
+
+          const conflictCheck = await this.checkConflict(
+            latest.resourceId,
+            targetDate,
+            latest.startTime,
+            latest.endTime
+          );
+
+          if (conflictCheck.hasConflict) {
+            conflicts.push({
+              scheduleId: latest.id,
+              customerName: latest.customerName,
+              resourceId: latest.resourceId,
+              resourceName,
+              date: targetDate,
+              startTime: latest.startTime,
+              endTime: latest.endTime,
+              conflictingBookingId: conflictCheck.conflictingBooking?.id,
+            });
+
+            await this.createAdminNotification({
+              type: 'booking',
+              referenceId: `conflict-${latest.id}-${targetDate}`,
+              title: 'Recurring Booking Conflict Detected',
+              customerName: latest.customerName,
+              details: `Conflict with #${conflictCheck.conflictingBooking?.id} on ${resourceName} for ${targetDate} (${formatTo12Hour(latest.startTime)}–${formatTo12Hour(latest.endTime)}). Slot was not overwritten.`,
+              date: targetDate,
+              time: `${formatTo12Hour(latest.startTime)} – ${formatTo12Hour(latest.endTime)}`,
+              status: 'Conflict',
+              recurringScheduleId: latest.id,
+              notificationKind: 'recurring_conflict',
+              actionUrl: `/#/admin?adminTab=recurring&scheduleId=${encodeURIComponent(latest.id)}`,
+            });
+            return;
+          }
+
+          const occurrenceKey = this.buildRecurringOccurrenceKey(
+            latest.id,
+            targetDate,
+            latest.startTime,
+            latest.endTime
+          );
+          const bookingId = generateBookingId();
+          const durationMinutes =
+            latest.durationMinutes || timeToMinutes(latest.endTime) - timeToMinutes(latest.startTime);
+          const originalPrice = latest.agreedPrice + (latest.discountAmount || 0);
+
+          const newBooking: Booking = {
+            id: bookingId,
+            customerName: latest.customerName,
+            phone: latest.phone,
+            resourceId: latest.resourceId,
+            resourceName,
+            category,
+            date: targetDate,
+            startTime: latest.startTime,
+            endTime: latest.endTime,
+            durationMinutes,
+            numberOfPeople: 1,
+            totalAmount: latest.agreedPrice,
+            originalPrice,
+            discountAmount: latest.discountAmount || 0,
+            discountType: latest.discountType || 'none',
+            discountValue: latest.discountValue || 0,
+            discountReason: 'Regular customer agreed recurring rate',
+            status: 'confirmed',
+            paymentStatus: 'unpaid',
+            guestCode: await this.generateUniqueGuestCode(),
+            checkInStatus: 'pending',
+            recurringScheduleId: latest.id,
+            recurringOccurrenceKey: occurrenceKey,
+            isRecurring: true,
+            attendanceStatus: 'scheduled',
+            occurrenceDate: targetDate,
+            notes: latest.notes ? `[Regular Customer] ${latest.notes}` : '[Regular Customer Recurring Booking]',
+            source: 'admin',
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+
+          if (this.isMongoConnected && this.db) {
+            try {
+              await this.db.collection<Booking>('bookings').insertOne(newBooking);
+            } catch (insErr: any) {
+              if (insErr?.code === 11000) {
+                // Idempotent duplicate key safeguard blocked duplicate occurrence insert cleanly
+                return;
+              }
+              throw insErr;
+            }
+          }
+          this.fileBookings.unshift(newBooking);
+          this.saveBookingsToFile();
+
+          try {
+            await this.linkPlayerToBooking(newBooking);
+          } catch (crmErr) {
+            console.warn('Non-fatal: Failed to link player to recurring booking:', crmErr);
+          }
+
+          generated.push(newBooking);
         });
-      });
-    }
+      }
 
-    return { generated, conflicts };
+      return { generated, conflicts };
+    });
   }
 
   async generateRecurringBookings(daysAhead = 14): Promise<{ generatedCount: number; conflictsCount: number; conflicts: any[] }> {
-    const schedules = await this.getRecurringSchedules('active');
-    let totalGenerated = 0;
-    const allConflicts: any[] = [];
-
-    for (const schedule of schedules) {
-      try {
-        const { generated, conflicts } = await this.generateRecurringBookingsForSchedule(schedule, daysAhead);
-        totalGenerated += generated.length;
-        allConflicts.push(...conflicts);
-      } catch (err) {
-        console.error(`Error generating recurring bookings for schedule ${schedule.id}:`, err);
+    return this.acquireLock('recurring_global_generator', async () => {
+      const leaseAcquired = await this.acquireSchedulerLock('recurring-booking-generator');
+      if (!leaseAcquired) {
+        return { generatedCount: 0, conflictsCount: 0, conflicts: [] };
       }
-    }
 
-    return {
-      generatedCount: totalGenerated,
-      conflictsCount: allConflicts.length,
-      conflicts: allConflicts,
-    };
+      try {
+        const schedules = await this.getRecurringSchedules('active');
+        let totalGenerated = 0;
+        const allConflicts: any[] = [];
+
+        for (const schedule of schedules) {
+          try {
+            const { generated, conflicts } = await this.generateRecurringBookingsForSchedule(schedule, daysAhead);
+            totalGenerated += generated.length;
+            allConflicts.push(...conflicts);
+          } catch (err) {
+            console.error(`Error generating recurring bookings for schedule ${schedule.id}:`, err);
+          }
+        }
+
+        return {
+          generatedCount: totalGenerated,
+          conflictsCount: allConflicts.length,
+          conflicts: allConflicts,
+        };
+      } finally {
+        await this.releaseSchedulerLock('recurring-booking-generator');
+      }
+    });
   }
 }
 

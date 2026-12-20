@@ -170,7 +170,10 @@ export interface Booking {
   isRecurring?: boolean;
   attendanceStatus?: 'scheduled' | 'arrived' | 'not_coming' | 'skipped' | 'cancelled';
   occurrenceDate?: string;
+  recurringOccurrenceKey?: string; // Unique key `${recurringScheduleId}::${occurrenceDate}::${startTime}-${endTime}`
   cancellationReason?: string;
+  cancellationSource?: 'occurrence' | 'schedule_paused' | 'schedule_cancelled' | 'schedule_deleted' | 'schedule_updated' | 'admin' | 'customer';
+  cancelledAt?: string;
 }
 
 export type RecurringFrequencyType = 'daily' | 'selected_days' | 'custom_weekly';
@@ -183,6 +186,17 @@ export interface RecurringScheduleOccurrenceAction {
   actionAt: string; // ISO string
   bookingId?: string;
   adminNotes?: string;
+}
+
+export interface RecurringOccurrenceException {
+  date: string; // 'YYYY-MM-DD'
+  startTime?: string;
+  endTime?: string;
+  status: 'cancelled' | 'skipped' | 'not_coming' | 'released';
+  reason?: string;
+  bookingId?: string;
+  cancelledAt: string; // ISO string
+  cancelledBy?: string;
 }
 
 export interface RecurringCustomerSchedule {
@@ -207,6 +221,9 @@ export interface RecurringCustomerSchedule {
   createdAt: string;
   updatedAt: string;
   lastGeneratedDate?: string;
+  cancelledDates?: string[]; // Permanent list of cancelled occurrence dates ('YYYY-MM-DD')
+  skippedDates?: string[]; // Permanent list of skipped/not-coming occurrence dates ('YYYY-MM-DD')
+  occurrenceExceptions?: RecurringOccurrenceException[];
   occurrenceActions?: RecurringScheduleOccurrenceAction[];
   history?: {
     timestamp: string;
@@ -258,15 +275,32 @@ export interface AdminBookingFilter {
 export interface AdminNotificationRecord {
   id: string; // e.g. 'notif_1732645892_abc123'
   type: 'booking' | 'dining' | 'event' | 'tournament';
-  referenceId: string; // e.g. 'GC-BSJHPB', 'GDR-2F61D0', 'GER-2BEBBE', 'GCA-ESF2-6AE0'
+  referenceId: string; // e.g. 'GC-BSJHPB', 'rec-create-REC-...', 'GDR-2F61D0'
   title: string;
   customerName: string;
-  details: string; // Resource name / table preference / event type
+  details: string; // Resource name / table preference / event type / consolidated recurring summary
   date: string;
   time: string;
   duration?: string;
   amount?: number;
-  status: string; // 'Confirmed', 'Pending', etc.
+  status: string; // 'Confirmed', 'Pending', 'Recurring Active', 'Cancelled', etc.
+  recurringScheduleId?: string;
+  notificationKind?:
+    | 'booking'
+    | 'recurring_created'
+    | 'recurring_updated'
+    | 'recurring_cancelled'
+    | 'recurring_paused'
+    | 'recurring_resumed'
+    | 'recurring_occurrence_cancelled'
+    | 'recurring_conflict'
+    | 'dining'
+    | 'event'
+    | 'tournament';
+  occurrenceCount?: number;
+  dateRange?: string;
+  scheduleSummary?: string;
+  actionUrl?: string;
   isRead: boolean;
   createdAt: string; // ISO string
   readAt?: string;
@@ -937,8 +971,11 @@ export interface PushNotificationPayload {
   tag?: string;
   data?: {
     url: string;
-    type: 'booking' | 'dining' | 'event' | 'tournament' | 'test';
+    type: 'booking' | 'dining' | 'event' | 'tournament' | 'recurring' | 'test';
     reference?: string;
+    bookingId?: string;
+    tournamentId?: string;
+    scheduleId?: string;
     timestamp?: number;
   };
 }

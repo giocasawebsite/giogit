@@ -29,6 +29,7 @@ export interface RouteParams {
   adminTournamentId?: string;
   adminPlayerId?: string;
   bookingId?: string;
+  scheduleId?: string;
   ref?: string;
   type?: string;
 }
@@ -874,7 +875,10 @@ export interface Booking {
   isRecurring?: boolean;
   attendanceStatus?: 'scheduled' | 'arrived' | 'not_coming' | 'skipped' | 'cancelled';
   occurrenceDate?: string;
+  recurringOccurrenceKey?: string;
   cancellationReason?: string;
+  cancellationSource?: 'occurrence' | 'schedule_paused' | 'schedule_cancelled' | 'schedule_deleted' | 'schedule_updated' | 'admin' | 'customer';
+  cancelledAt?: string;
 }
 
 export type RecurringFrequencyType = 'daily' | 'selected_days' | 'custom_weekly';
@@ -887,6 +891,17 @@ export interface RecurringScheduleOccurrenceAction {
   actionAt: string; // ISO string
   bookingId?: string;
   adminNotes?: string;
+}
+
+export interface RecurringOccurrenceException {
+  date: string; // 'YYYY-MM-DD'
+  startTime?: string;
+  endTime?: string;
+  status: 'cancelled' | 'skipped' | 'not_coming' | 'released';
+  reason?: string;
+  bookingId?: string;
+  cancelledAt: string;
+  cancelledBy?: string;
 }
 
 export interface RecurringCustomerSchedule {
@@ -911,6 +926,9 @@ export interface RecurringCustomerSchedule {
   createdAt: string;
   updatedAt: string;
   lastGeneratedDate?: string;
+  cancelledDates?: string[];
+  skippedDates?: string[];
+  occurrenceExceptions?: RecurringOccurrenceException[];
   occurrenceActions?: RecurringScheduleOccurrenceAction[];
   history?: {
     timestamp: string;

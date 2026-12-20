@@ -49,6 +49,8 @@ import { getNowInKolkata, formatTo12Hour, timeToMinutes, minutesToTime, getDayOf
 
 interface AdminRecurringCustomersProps {
   passcode: string;
+  targetScheduleId?: string | null;
+  onClearTargetSchedule?: () => void;
 }
 
 const ALL_DAYS: { key: DayOfWeek; label: string; full: string }[] = [
@@ -61,7 +63,11 @@ const ALL_DAYS: { key: DayOfWeek; label: string; full: string }[] = [
   { key: 'sun', label: 'Sun', full: 'Sunday' },
 ];
 
-export const AdminRecurringCustomers: React.FC<AdminRecurringCustomersProps> = ({ passcode }) => {
+export const AdminRecurringCustomers: React.FC<AdminRecurringCustomersProps> = ({
+  passcode,
+  targetScheduleId,
+  onClearTargetSchedule,
+}) => {
   const [schedules, setSchedules] = useState<RecurringCustomerSchedule[]>([]);
   const [todayBookings, setTodayBookings] = useState<Booking[]>([]);
   const [resources, setResources] = useState<GamingResource[]>([]);
@@ -342,25 +348,27 @@ export const AdminRecurringCustomers: React.FC<AdminRecurringCustomersProps> = (
     }
   };
 
-  // Quick Action on Occurrence: 'arrived' | 'not_coming' | 'skipped' | 'released'
+  // Quick Action on Occurrence: 'arrived' | 'not_coming' | 'skipped' | 'cancelled' | 'released'
   const handleOccurrenceAction = async (
     sch: RecurringCustomerSchedule,
     date: string,
-    action: 'arrived' | 'not_coming' | 'skipped' | 'released'
+    action: 'arrived' | 'not_coming' | 'skipped' | 'cancelled' | 'released'
   ) => {
     const actionLabel =
       action === 'arrived'
         ? 'mark as Arrived'
         : action === 'not_coming'
-        ? 'mark as Not Coming (freeing today\'s slot)'
+        ? `mark as Not Coming (freeing slot on ${date})`
         : action === 'skipped'
-        ? 'skip today\'s session'
-        : 'release today\'s slot';
+        ? `skip the session on ${date}`
+        : action === 'cancelled'
+        ? `cancel the occurrence on ${date}`
+        : `release the slot on ${date}`;
 
     if (action !== 'arrived') {
       const confirmRelease = window.confirm(
         `Are you sure you want to ${actionLabel} for ${sch.customerName} on ${date}?\n\n` +
-        `This ONLY affects today's slot. The recurring schedule and tomorrow's bookings will NOT be touched.`
+        `This ONLY cancels ${date}. The rest of the recurring schedule stays active.`
       );
       if (!confirmRelease) return;
     }
@@ -370,6 +378,10 @@ export const AdminRecurringCustomers: React.FC<AdminRecurringCustomersProps> = (
       const res = await recurringApi.recordRecurringOccurrenceAction(passcode, sch.id, date, action);
       setSuccessMessage(res.message);
       await loadData(true);
+      if (historyTarget && historyTarget.id === sch.id) {
+        const detailed = await recurringApi.getRecurringScheduleById(passcode, sch.id);
+        setHistoryTarget(detailed);
+      }
     } catch (err: any) {
       alert(err?.message || 'Failed to record occurrence action.');
     } finally {
@@ -378,7 +390,7 @@ export const AdminRecurringCustomers: React.FC<AdminRecurringCustomersProps> = (
   };
 
   // Open History / linked bookings drawer
-  const handleViewHistory = async (sch: RecurringCustomerSchedule) => {
+  const handleViewHistory = useCallback(async (sch: RecurringCustomerSchedule) => {
     try {
       setHistoryLoading(true);
       const detailed = await recurringApi.getRecurringScheduleById(passcode, sch.id);
@@ -388,7 +400,19 @@ export const AdminRecurringCustomers: React.FC<AdminRecurringCustomersProps> = (
     } finally {
       setHistoryLoading(false);
     }
-  };
+  }, [passcode]);
+
+  // Deep-link directly from consolidated recurring notification to the exact schedule
+  useEffect(() => {
+    if (!targetScheduleId || loading || schedules.length === 0) return;
+    const match = schedules.find((s) => s.id === targetScheduleId);
+    if (match) {
+      setStatusFilter('all');
+      setSearchQuery(match.customerName);
+      handleViewHistory(match);
+    }
+    onClearTargetSchedule?.();
+  }, [targetScheduleId, loading, schedules, handleViewHistory, onClearTargetSchedule]);
 
   // Trigger manual 14-day rolling generation
   const handleTriggerSync = async () => {
@@ -1450,14 +1474,14 @@ export const AdminRecurringCustomers: React.FC<AdminRecurringCustomersProps> = (
                           <div className="text-[11px] text-brand-subtle flex items-center gap-2">
                             <span>ID: {b.id}</span>
                             <span>•</span>
-                            <span>₹{b.totalPrice}</span>
+                            <span>₹{b.totalAmount ?? b.totalPrice ?? 0}</span>
                             <span>•</span>
                             <span className="capitalize">{b.paymentStatus || 'pending'}</span>
                           </div>
                         </div>
 
-                        {/* Status / Attendance Pill */}
-                        <div>
+                        {/* Status / Attendance Pill + Quick Cancel Occurrence button */}
+                        <div className="flex items-center gap-2">
                           {b.attendanceStatus === 'arrived' ? (
                             <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 font-bold text-[10px] border border-emerald-500/30">
                               Arrived
@@ -1467,9 +1491,20 @@ export const AdminRecurringCustomers: React.FC<AdminRecurringCustomersProps> = (
                               Cancelled / Freed
                             </span>
                           ) : (
-                            <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 font-bold text-[10px] border border-amber-500/30">
-                              Reserved
-                            </span>
+                            <>
+                              <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 font-bold text-[10px] border border-amber-500/30">
+                                Reserved
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleOccurrenceAction(historyTarget, b.date, 'cancelled')}
+                                disabled={refreshing}
+                                className="px-2 py-0.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 text-[10px] font-bold transition-colors disabled:opacity-50"
+                                title="Cancel this occurrence and free the slot without regenerating it"
+                              >
+                                Cancel Date
+                              </button>
+                            </>
                           )}
                         </div>
                       </div>

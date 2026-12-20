@@ -128,11 +128,11 @@ export const AdminNotificationBanner: React.FC<AdminNotificationBannerProps> = (
             </div>
           </div>
 
-          {/* Middle Row: Customer Name & Equipment/Table Info */}
+          {/* Middle Row: Title / Customer Name & Equipment/Table Info */}
           <div className="mb-2.5">
             <div className="flex items-baseline justify-between gap-2">
               <h4 className="font-serif text-base font-bold text-[#FBF7F0] truncate tracking-tight">
-                {notif.customerName}
+                {notif.recurringScheduleId ? notif.title : notif.customerName}
               </h4>
               {notif.amount !== undefined && notif.amount > 0 && (
                 <span className="font-mono text-xs font-bold text-[#A4B476] bg-[#556B2F]/15 px-2 py-0.5 rounded border border-[#556B2F]/30 shrink-0">
@@ -141,7 +141,13 @@ export const AdminNotificationBanner: React.FC<AdminNotificationBannerProps> = (
               )}
             </div>
 
-            <p className="text-xs text-[#EADCCF] font-medium truncate mt-0.5">
+            <p
+              className={`text-xs text-[#EADCCF] font-medium mt-0.5 ${
+                notif.recurringScheduleId || (notif.details && notif.details.includes('\n'))
+                  ? 'whitespace-pre-line leading-relaxed'
+                  : 'truncate'
+              }`}
+            >
               {notif.details}
             </p>
           </div>

@@ -180,3 +180,73 @@ export function isDateInRange(dateStr: string, startDate: string, endDate?: stri
   if (endDate && dateStr > endDate) return false;
   return true;
 }
+
+/**
+ * Difference in days from startDateStr to endDateStr ('YYYY-MM-DD')
+ */
+export function diffDaysBetweenDates(startDateStr: string, endDateStr: string): number {
+  const [y1, m1, d1] = startDateStr.split('-').map(Number);
+  const [y2, m2, d2] = endDateStr.split('-').map(Number);
+  const t1 = Date.UTC(y1, (m1 || 1) - 1, d1 || 1, 12, 0, 0);
+  const t2 = Date.UTC(y2, (m2 || 1) - 1, d2 || 1, 12, 0, 0);
+  return Math.round((t2 - t1) / (24 * 60 * 60 * 1000));
+}
+
+const MONTH_NAMES = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+];
+
+const WEEKDAY_FULL: Record<string, string> = {
+  mon: 'Monday',
+  tue: 'Tuesday',
+  wed: 'Wednesday',
+  thu: 'Thursday',
+  fri: 'Friday',
+  sat: 'Saturday',
+  sun: 'Sunday',
+};
+
+/**
+ * Formats '2026-12-01' -> '1 December' (or '1 December 2026' when includeYear=true)
+ */
+export function formatReadableDate(dateStr?: string, includeYear = false): string {
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return dateStr || '';
+  const [year, month, day] = dateStr.split('-').map(Number);
+  const monthName = MONTH_NAMES[(month || 1) - 1] || String(month);
+  return includeYear ? `${day} ${monthName} ${year}` : `${day} ${monthName}`;
+}
+
+/**
+ * Formats period like '1 December – 31 December' or 'From 1 December (Ongoing)'
+ */
+export function formatDateRangePeriod(startDate: string, endDate?: string): string {
+  if (!startDate) return '';
+  if (!endDate) {
+    return `From ${formatReadableDate(startDate, true)} (Ongoing)`;
+  }
+  const startYear = startDate.slice(0, 4);
+  const endYear = endDate.slice(0, 4);
+  const sameYear = startYear === endYear;
+  return `${formatReadableDate(startDate, !sameYear)} – ${formatReadableDate(endDate, !sameYear)}`;
+}
+
+/**
+ * Formats frequency + selectedDays into natural English summary like 'Every Monday, Wednesday and Friday'
+ */
+export function formatRecurringScheduleDays(
+  frequency: string,
+  selectedDays?: string[]
+): string {
+  const days = Array.isArray(selectedDays) ? selectedDays : [];
+  if (frequency === 'daily' || days.length === 7 || days.length === 0) {
+    return 'Every day';
+  }
+  const order = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+  const sorted = order
+    .filter((d) => days.includes(d))
+    .map((d) => WEEKDAY_FULL[d] || d);
+  if (sorted.length === 1) return `Every ${sorted[0]}`;
+  if (sorted.length === 2) return `Every ${sorted[0]} and ${sorted[1]}`;
+  return `Every ${sorted.slice(0, -1).join(', ')} and ${sorted[sorted.length - 1]}`;
+}

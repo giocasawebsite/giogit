@@ -212,8 +212,8 @@ router.patch('/:id/status', async (req: Request, res: Response) => {
     const { id } = req.params;
     const { status } = req.body;
 
-    if (!['active', 'paused', 'ended'].includes(status)) {
-      return res.status(400).json({ success: false, error: 'Invalid status. Must be "active", "paused", or "ended".' });
+    if (!['active', 'paused', 'ended', 'cancelled'].includes(status)) {
+      return res.status(400).json({ success: false, error: 'Invalid status. Must be "active", "paused", "ended", or "cancelled".' });
     }
 
     const updated = await dbService.setRecurringScheduleStatus(id, status);
@@ -223,7 +223,7 @@ router.patch('/:id/status', async (req: Request, res: Response) => {
 
     return res.json({
       success: true,
-      message: `Schedule ${status === 'active' ? 'resumed' : status === 'paused' ? 'paused' : 'ended'} successfully.`,
+      message: `Schedule ${status === 'active' ? 'resumed' : status === 'paused' ? 'paused' : 'cancelled'} successfully.`,
       data: updated,
     });
   } catch (err: any) {
@@ -255,9 +255,11 @@ router.post('/:id/occurrences/:date/action', async (req: Request, res: Response)
 
     return res.json({
       success: true,
+      alreadyCancelled: Boolean(result.alreadyCancelled),
       message: result.message,
       data: {
         booking: result.booking,
+        schedule: result.schedule,
       },
     });
   } catch (err: any) {
